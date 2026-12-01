@@ -47,7 +47,7 @@ test('groups PDFs from archive subfolders instead of listing them one by one', (
 test('rejects files without a КП number', () => {
   const result = analyse([entry('Раздел 1 - Связь/прайс-лист.pdf')])
   assert.equal(result.totals.pdfs, 0)
-  assert.match(result.issues.join('\n'), /не начинается с номера КП/)
+  assert.match(result.unnumbered[0].message, /не начинается с номера КП/)
 })
 
 test('rejects duplicate offer numbers in one section', () => {

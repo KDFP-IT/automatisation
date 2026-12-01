@@ -36,6 +36,7 @@ RELATIONSHIPS = "word/_rels/document.xml.rels"
 CONTENT_TYPES = "[Content_Types].xml"
 STYLES = "word/styles.xml"
 DIVIDER = re.compile(rf"^{PRICE_LIST}(\d+)\b", re.I)
+SUMMARY_SECTION_TITLE = "Конъюнктурный анализ цен на материалы и оборудования."
 
 
 def qname(prefix, name):
@@ -183,7 +184,8 @@ def normalize_price_list_appendix(first, titles):
             raise ValueError("В приложении КП встретилась таблица или другой отдельный объект.")
         text = paragraph_text(paragraph)
         heading = DIVIDER.match(text)
-        if text and not heading:
+        punctuation_with_picture = text == "." and paragraph.find(".//w:drawing", NS) is not None
+        if text and not heading and not punctuation_with_picture:
             raise ValueError("В приложении КП есть текст вне разделителя. Сборка остановлена для его сохранения.")
         # Only replace ordinary picture runs, page breaks and empty paragraphs.
         for child in paragraph:
@@ -225,8 +227,92 @@ def normalize_price_list_appendix(first, titles):
     return headings
 
 
+def estimate_heading(document):
+    return next((p for p in document.findall("w:body/w:p", NS)
+                 if paragraph_text(p).casefold().rstrip(".") in {
+                     "конъюнктурный анализ цен на материалы и оборудования",
+                     "конъюнктурный анализ цен на материалы и оборудование",
+                 } and p.find("w:pPr/w:sectPr", NS) is not None), None)
+
+
+def seed_empty_estimate(document, titles):
+    heading = estimate_heading(document)
+    if heading is None:
+        return
+    placeholder = heading.getnext()
+    tail = placeholder.getnext() if placeholder is not None else None
+    if (not empty_offer_block(placeholder) or tail is None
+            or tail.tag != qname("w", "sectPr") or tail.getnext() is not None):
+        return
+    if placeholder.find("w:pPr/w:sectPr", NS) is None:
+        attach_section(placeholder, deepcopy(tail))
+    for number, title in titles.items():
+        divider = xml.Element(qname("w", "p"))
+        divider.append(deepcopy(heading.find("w:pPr", NS)))
+        run = xml.SubElement(divider, qname("w", "r"))
+        xml.SubElement(run, qname("w", "t")).text = f"ПРАЙС-ЛИСТЫ К РАЗДЕЛУ КАЦ №{number} — {title}"
+        tail.addprevious(divider)
+        tail.addprevious(xml.Element(qname("w", "p")))
+
+
+def append_offer_sections(document, titles):
+    body = document.find("w:body", NS)
+    tail = body.find("w:sectPr", NS)
+    if tail is None:
+        raise ValueError("В Word отсутствуют завершающие параметры страницы.")
+    boundary = tail.getprevious()
+    if not empty_offer_block(boundary):
+        boundary = xml.Element(qname("w", "p"))
+        tail.addprevious(boundary)
+    previous = boundary.getprevious()
+    if previous is not None and previous.find("w:pPr/w:sectPr", NS) is not None:
+        body.remove(boundary)
+    elif boundary.find("w:pPr/w:sectPr", NS) is None:
+        attach_section(boundary, deepcopy(tail))
+    for number, title in titles.items():
+        tail.addprevious(appendix_heading(f"ПРАЙС-ЛИСТЫ К РАЗДЕЛУ КАЦ №{number} — {title}", tail))
+        tail.addprevious(xml.Element(qname("w", "p")))
+    numbering = tail.find("w:pgNumType", NS)
+    if numbering is not None:
+        numbering.attrib.pop(qname("w", "start"), None)
+
+
+def appendix_heading(title, template):
+    heading = xml.Element(qname("w", "p"))
+    section = deepcopy(template)
+    numbering = section.find("w:pgNumType", NS)
+    if numbering is not None:
+        numbering.attrib.pop(qname("w", "start"), None)
+    section_type = section.find("w:type", NS)
+    if section_type is not None:
+        section_type.set(qname("w", "val"), "nextPage")
+    attach_section(heading, section)
+    props = heading.find("w:pPr", NS)
+    xml.SubElement(props, qname("w", "jc"), {qname("w", "val"): "center"})
+    xml.SubElement(props, qname("w", "outlineLvl"), {qname("w", "val"): "0"})
+    props.remove(section)
+    props.append(section)
+    run = xml.SubElement(heading, qname("w", "r"))
+    run_props = xml.SubElement(run, qname("w", "rPr"))
+    xml.SubElement(run_props, qname("w", "rFonts"), {
+        qname("w", key): "Times New Roman" for key in ("ascii", "hAnsi", "cs")
+    })
+    for tag in ("b", "bCs"):
+        xml.SubElement(run_props, qname("w", tag))
+    for tag in ("sz", "szCs"):
+        xml.SubElement(run_props, qname("w", tag), {qname("w", "val"): "28"})
+    xml.SubElement(run, qname("w", "t")).text = title
+    return heading
+
+
 def prepare_layout(document, titles, single):
     dividers = find_dividers(document)
+    if not dividers:
+        seed_empty_estimate(document, titles)
+        dividers = find_dividers(document)
+    if not dividers:
+        append_offer_sections(document, titles)
+        dividers = find_dividers(document)
     if single:
         number = next(iter(titles))
         if number not in dividers:
@@ -261,7 +347,7 @@ def prepare_layout(document, titles, single):
     if empty and len(empty) != len(pairs):
         raise ValueError("Пустые блоки КП нельзя смешивать с оформленными блоками.")
     for number, (divider, block) in pairs.items():
-        existing_runs[number] = populate_empty_block(block) if empty else block_runs(block)
+        existing_runs[number] = populate_empty_block(block) if empty_offer_block(block) else block_runs(block)
         body.remove(divider)
         body.remove(block)
 
@@ -306,7 +392,13 @@ def prepare_layout(document, titles, single):
     return layout
 
 
-def render_offers(offers, png_folder):
+def large_landscape_offer(image):
+    return (image.width > image.height * 1.10
+            and image.width > 425 * 350 / 25.4
+            and image.height > 302 * 350 / 25.4)
+
+
+def render_offers(offers, png_folder, vector_sources=None):
     png_folder.mkdir()
     orientation_reader = shutil.which("tesseract") if sys.platform == "linux" else None
     rows = []
@@ -326,6 +418,8 @@ def render_offers(offers, png_folder):
                             if rotation in (90, 270):
                                 image = image.rotate(-rotation, expand=True)
                         image.convert("RGB").save(target, quality=95, subsampling=0, dpi=(350, 350))
+                        if vector_sources is not None and sys.platform == "linux" and large_landscape_offer(image):
+                            vector_sources[target] = offer
                     rows.append((offer.name, index + 1, target))
         except Exception as error:
             raise ValueError(f"Не удалось подготовить «{offer.name}»: {error}") from error
@@ -508,11 +602,34 @@ def insert_summary(document, pages, shape_id, relationships, content_types, exis
     headings = [p for p in body.findall("w:p", NS)
                 if paragraph_text(p).casefold() == "сводная таблица результатов конъюнктурного анализа"
                 and p.find("w:pPr/w:sectPr", NS) is not None]
+    if not headings and (alternate := estimate_heading(document)) is not None:
+        following = alternate.getnext()
+        if following is not None and DIVIDER.match(paragraph_text(following)):
+            placeholder = xml.Element(qname("w", "p"))
+            attach_section(placeholder, deepcopy(alternate.find("w:pPr/w:sectPr", NS)))
+            alternate.addnext(placeholder)
+        headings = [alternate]
+    if not headings:
+        divider = next(iter(find_dividers(document).values()))
+        template = divider.find("w:pPr/w:sectPr", NS)
+        heading = appendix_heading(SUMMARY_SECTION_TITLE, template)
+        block = xml.Element(qname("w", "p"))
+        attach_section(block, deepcopy(heading.find("w:pPr/w:sectPr", NS)))
+        divider.addprevious(heading)
+        divider.addprevious(block)
+        headings = [heading]
     if len(headings) != 1:
         raise ValueError("В DOCX нужен один оформленный раздел «Сводная таблица результатов конъюнктурного анализа».")
+    heading_text = headings[0].findall("w:r/w:t", NS)
+    if heading_text:
+        heading_text[0].text = SUMMARY_SECTION_TITLE
+        for fragment in heading_text[1:]:
+            fragment.text = ""
     block = headings[0].getnext()
     if not empty_offer_block(block) or block.find("w:pPr/w:sectPr", NS) is None:
-        raise ValueError("После заголовка сводной таблицы нужен пустой абзац с разрывом раздела.")
+        block = xml.Element(qname("w", "p"))
+        attach_section(block, deepcopy(headings[0].find("w:pPr/w:sectPr", NS)))
+        headings[0].addnext(block)
     props = block.find("w:pPr", NS)
     section = props.find("w:sectPr", NS)
     size, _, _ = page_size(section)
@@ -602,7 +719,7 @@ def write_document(source, target, titles, sections, single, summary_pages=(), s
         content_types = xml.fromstring(archive.read(CONTENT_TYPES))
         layout = prepare_layout(document, titles, single)
         existing_ids = {item.get("Id") for item in relationships}
-        shape_id = max(int(item.get("id")) for item in document.findall(".//wp:docPr", NS))
+        shape_id = max((int(item.get("id")) for item in document.findall(".//wp:docPr", NS)), default=0)
         existing_parts = set(archive.namelist())
         images = insert_summary(document, summary_pages, shape_id, relationships, content_types, existing_ids,
                                 existing_parts, summary_title) if summary_pages else {}
@@ -612,7 +729,7 @@ def write_document(source, target, titles, sections, single, summary_pages=(), s
         for section, rows in sections.items():
             block, old_runs = layout[section]
             linux = sys.platform == "linux"
-            landscape = []
+            page_formats = []
             page_style = offer_section(block) if linux else None
             for run in old_runs:
                 block.remove(run)
@@ -622,8 +739,11 @@ def write_document(source, target, titles, sections, single, summary_pages=(), s
                 if linux:
                     with Image.open(png) as image:
                         wide = image.width > image.height * 1.10
-                    landscape.append(wide)
-                    resize_offer_extent(run, page_style, wide)
+                        # The input JPEG is rendered at 350 dpi. Keep A4 and A3 PDFs
+                        # on the regular template and enlarge larger landscape sheets.
+                        large = large_landscape_offer(image)
+                    page_formats.append((wide, large))
+                    resize_offer_extent(run, page_style, wide, large)
                 image_part, data = prepare_image(
                     run, section, index, shape_id, offer, page, png,
                     relationships, existing_ids, existing_parts,
@@ -631,7 +751,7 @@ def write_document(source, target, titles, sections, single, summary_pages=(), s
                 output.writestr(image_part, data)
                 block.append(run)
             if linux:
-                separate_offer_paragraphs(block, landscape, page_style)
+                separate_offer_paragraphs(block, page_formats, page_style)
 
         if not any(item.get("Extension", "").lower() == "png" for item in content_types):
             xml.SubElement(content_types, qname("ct", "Default"),
@@ -679,7 +799,7 @@ def page_size(section):
     return size, int(size.get(qname("w", "w"))), int(size.get(qname("w", "h")))
 
 
-def resize_offer_extent(run, section, landscape):
+def resize_offer_extent(run, section, landscape, large):
     _, width, height = page_size(section)
     already_oriented = (width > height) == landscape
     if already_oriented and not landscape:
@@ -690,11 +810,16 @@ def resize_offer_extent(run, section, landscape):
     cx = int(extent.get("cx")) + shift
     cy = int(extent.get("cy")) - shift
     if landscape:
+        page_width, page_height = max(width, height), min(width, height)
+        if large:
+            cx += (23811 - page_width) * 635
+            cy += (16838 - page_height) * 635
+            page_width = 23811
         margins = section.find("w:pgMar", NS)
         if margins is not None:
             side_space = sum(int(margins.get(qname("w", side), "0"))
                              for side in ("left", "right", "gutter"))
-            cx = max(cx, (max(width, height) - side_space - 80) * 635)
+            cx = max(cx, (page_width - side_space - 80) * 635)
     if min(cx, cy) <= 0:
         raise ValueError("Поля шаблона не оставляют места для изображения в выбранной ориентации.")
     for size in [extent, *inline.findall(".//a:xfrm/a:ext", NS)]:
@@ -702,13 +827,16 @@ def resize_offer_extent(run, section, landscape):
         size.set("cy", str(cy))
 
 
-def oriented_section(template, landscape, continuation):
+def oriented_section(template, landscape, large, *, continuation):
     section = deepcopy(template)
     size, width, height = page_size(section)
     if (width > height) != landscape:
         size.set(qname("w", "w"), str(height))
         size.set(qname("w", "h"), str(width))
         size.set(qname("w", "orient"), "landscape" if landscape else "portrait")
+    if large:
+        for key, value in (("w", "23811"), ("h", "16838"), ("orient", "landscape"), ("code", "8")):
+            size.set(qname("w", key), value)
     if continuation:
         kind = section.find("w:type", NS)
         if kind is None:
@@ -721,8 +849,8 @@ def oriented_section(template, landscape, continuation):
     return section
 
 
-def separate_offer_paragraphs(block, landscape, section):
-    """Give Writer separate pages and split the section when orientation changes."""
+def separate_offer_paragraphs(block, page_formats, section):
+    """Give Writer separate pages and split the section when page format changes."""
     runs = block.findall("w:r", NS)
     properties = block.find("w:pPr", NS)
     tail = section.getparent() is block.getparent()
@@ -735,8 +863,8 @@ def separate_offer_paragraphs(block, landscape, section):
         paragraph = xml.Element(qname("w", "p"))
         props = deepcopy(base_props)
         page_break = props.find("w:pageBreakBefore", NS)
-        if landscape[index] != landscape[index - 1]:
-            attach_section(previous, oriented_section(section, landscape[index - 1], continuation))
+        if page_formats[index] != page_formats[index - 1]:
+            attach_section(previous, oriented_section(section, *page_formats[index - 1], continuation=continuation))
             continuation = True
             if page_break is not None:
                 props.remove(page_break)
@@ -750,7 +878,7 @@ def separate_offer_paragraphs(block, landscape, section):
         paragraph.append(run)
         previous.addnext(paragraph)
         previous = paragraph
-    final = oriented_section(section, landscape[-1], continuation)
+    final = oriented_section(section, *page_formats[-1], continuation=continuation)
     if tail:
         section.getparent().replace(section, final)
     else:
@@ -966,6 +1094,69 @@ def restore_vector_summary(pdf, summary_pdf):
     pdf.with_suffix(".vector.pdf").replace(pdf)
 
 
+def restore_vector_offers(pdf, drawings):
+    from pypdf import PdfReader, PdfWriter, Transformation
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, FloatObject, NameObject
+
+    writer = PdfWriter(clone_from=pdf)
+    for physical, source, number in drawings:
+        page = writer.pages[physical - 1]
+        contents = page.get_contents()
+        objects = page["/Resources"]["/XObject"]
+        # Writer draws the body image with a placement matrix immediately before Do.
+        candidates = [
+            (index, matrix)
+            for index, (args, operator) in enumerate(contents.operations)
+            if index and operator == b"Do" and objects[args[0]].get("/Subtype") == "/Image"
+            for matrix, previous in [contents.operations[index - 1]]
+            if previous == b"cm" and matrix[1] == matrix[2] == 0
+            and matrix[0] > float(page.mediabox.width) / 2
+            and matrix[3] > float(page.mediabox.height) / 2
+        ]
+        if len(candidates) != 1:
+            raise ValueError(f"Не удалось определить область чертежа на странице PDF {physical}.")
+        index, (width, _, _, height, left, bottom) = candidates[0]
+        drawing = PdfReader(source).pages[number - 1]
+        box = drawing.cropbox
+        width, height, left, bottom = map(float, (width, height, left, bottom))
+        placement = Transformation().rotate(-drawing.rotation)
+        lower = placement.apply_on((float(box.left), float(box.bottom)))
+        upper = placement.apply_on((float(box.right), float(box.top)))
+        if abs(upper[0] - lower[0]) < abs(upper[1] - lower[1]):
+            placement = placement.rotate(90)
+            lower = placement.apply_on((float(box.left), float(box.bottom)))
+            upper = placement.apply_on((float(box.right), float(box.top)))
+        drawing_width, drawing_height = (abs(a - b) for a, b in zip(lower, upper))
+        scale = min(width / drawing_width, height / drawing_height)
+        x = left + (width - drawing_width * scale) / 2
+        y = bottom + (height - drawing_height * scale) / 2
+        placement = placement.translate(*(-min(a, b) for a, b in zip(lower, upper))).scale(scale).translate(x, y)
+        # A Form preserves the drawing stream without parsing or rewriting its operators.
+        form = DecodedStreamObject()
+        form.set_data(drawing.get_contents().get_data())
+        form.update({
+            NameObject("/Type"): NameObject("/XObject"),
+            NameObject("/Subtype"): NameObject("/Form"),
+            NameObject("/BBox"): box.clone(writer),
+            NameObject("/Resources"): drawing["/Resources"].clone(writer),
+        })
+        if "/Group" in drawing:
+            form[NameObject("/Group")] = drawing["/Group"].clone(writer)
+        replacement = NameObject(f"/KacDrawing{physical}")
+        local_objects = DictionaryObject(objects)
+        local_objects.pop(contents.operations[index][0][0])
+        local_objects[replacement] = writer._add_object(form.flate_encode())
+        resources = DictionaryObject(page["/Resources"])
+        resources[NameObject("/XObject")] = local_objects
+        page[NameObject("/Resources")] = resources
+        contents.operations[index - 1] = ([FloatObject(value) for value in placement.ctm], b"cm")
+        contents.operations[index] = ([replacement], b"Do")
+        page.replace_contents(contents)
+    with pdf.with_suffix(".drawings.pdf").open("wb") as output:
+        writer.write(output)
+    pdf.with_suffix(".drawings.pdf").replace(pdf)
+
+
 def check_pagination(sections, report):
     pages = [page for page in report if page["section"] in sections]
     expected = [(number, index) for number, rows in sections.items()
@@ -1096,11 +1287,12 @@ def assemble(source, folder, output, *, approve, workbook=None):
         result = work / "result"
         result.mkdir()
         sections = {}
+        vector_sources = {}
         png_root = result / "Картинки"
         png_root.mkdir()
         for section, (_, offers) in source_sections.items():
             png_folder = png_root / f"Раздел {section}"
-            rows = render_offers(offers, png_folder)
+            rows = render_offers(offers, png_folder, vector_sources)
             sections[section] = rows
             print(f"Раздел {section} — {len(offers)} КП, {len(rows)} стр.")
             for offer in offers:
@@ -1117,9 +1309,14 @@ def assemble(source, folder, output, *, approve, workbook=None):
         write_document(source, docx, titles, sections, single, summary_pages, summary_title)
         print("Обновление оглавления и экспорт PDF…")
         pages = check_pagination(sections, export(docx, pdf, work / "pages.json"))
+        rows = [row for section_rows in sections.values() for row in section_rows]
+        drawings = [(page["physical"], vector_sources[image], number)
+                    for (_, number, image), page in zip(rows, pages, strict=True)
+                    if image in vector_sources]
+        if drawings:
+            restore_vector_offers(pdf, drawings)
         if summary_pages:
             restore_vector_summary(pdf, work / "summary.pdf")
-        rows = [row for section_rows in sections.values() for row in section_rows]
         with pdfium.PdfDocument(pdf) as exported:
             if len(exported) < pages[-1]["physical"]:
                 raise ValueError("В PDF отсутствуют страницы из отчёта экспорта.")
