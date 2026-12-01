@@ -18,7 +18,7 @@ const dragActive = ref(false)
 const docxDragActive = ref(false)
 const structureOpen = ref(false)
 const compositionOpen = ref(false)
-const problems = ref([])
+const excludeUnnumbered = ref(false)
 const error = ref('')
 const phase = ref('form')
 const result = ref()
@@ -32,12 +32,8 @@ const dashoffset = computed(() => circumference * (1 - progress.value / 100))
 
 const sourceDocx = computed(() => docxFile.value)
 const hasSelection = computed(() => Boolean(analysis.value.totals.pdfs))
-const canSubmit = computed(() => Boolean(
-  available.value
-  && (sourceDocx.value || configuredTemplate.value)
-  && analysis.value.totals.pdfs
-  && !analysis.value.issues.length
-))
+const problems = computed(validate)
+const canSubmit = computed(() => problems.value.length === 0)
 const ignoredTotal = computed(() => (
   analysis.value.ignored.reduce((sum, group) => sum + group.count, 0)
   + analysis.value.letters.length
@@ -112,16 +108,17 @@ function clearDocx() {
 
 function apply(files) {
   analysis.value = files.length ? analyse(files) : emptyAnalysis()
+  excludeUnnumbered.value = false
   if (analysis.value.docx && !docxFile.value) docxFile.value = analysis.value.docx
   result.value = undefined
-  problems.value = []
 }
 
 function clearSelection() {
   analysis.value = emptyAnalysis()
   docxFile.value = undefined
+  xlsxFile.value = undefined
+  excludeUnnumbered.value = false
   result.value = undefined
-  problems.value = []
   error.value = ''
 }
 
@@ -136,9 +133,11 @@ async function onDrop(event) {
 
 function validate() {
   const found = []
+  if (!available.value) found.push('Обработчик КАЦ недоступен.')
   if (!sourceDocx.value && !configuredTemplate.value) found.push('Выберите основной документ DOCX.')
   if (!analysis.value.totals.pdfs) found.push('В выбранных папках нет PDF в папках вида «Раздел 1 - Название».')
   found.push(...analysis.value.issues)
+  if (!excludeUnnumbered.value) found.push(...analysis.value.unnumbered.map(file => file.message))
   return found
 }
 
@@ -168,7 +167,6 @@ function notifyDone() {
 }
 
 async function submit() {
-  problems.value = validate()
   if (problems.value.length) return
   error.value = ''
   phase.value = 'progress'
@@ -413,7 +411,7 @@ onMounted(async () => {
           </section>
 
           <UAlert
-            v-if="problems.length"
+            v-if="problems.length && (sourceDocx || xlsxFile || hasSelection || analysis.ignored.length || analysis.unnumbered.length || analysis.issues.length || !available)"
             class="mt-6"
             color="error"
             variant="subtle"
@@ -423,6 +421,17 @@ onMounted(async () => {
             <template #description>
               <ul class="list-disc space-y-1 pl-4">
                 <li v-for="problem in problems" :key="problem">{{ problem }}</li>
+              </ul>
+              <UButton v-if="analysis.unnumbered.length && !excludeUnnumbered && hasSelection"
+                type="button" color="neutral" variant="outline" class="mt-3"
+                label="Исключить PDF без номера КП" @click="excludeUnnumbered = true" />
+            </template>
+          </UAlert>
+          <UAlert v-if="excludeUnnumbered" class="mt-6" color="warning" variant="subtle"
+            title="PDF без номера КП исключены из сборки">
+            <template #description>
+              <ul class="list-disc space-y-1 break-all pl-4">
+                <li v-for="file in analysis.unnumbered" :key="file.path">{{ file.path }}</li>
               </ul>
             </template>
           </UAlert>
@@ -437,7 +446,7 @@ onMounted(async () => {
               </div>
             </div>
             <div class="flex items-center gap-2">
-              <UButton v-if="hasSelection || sourceDocx" type="button" color="neutral" variant="ghost" label="Очистить" @click="clearSelection" />
+              <UButton v-if="hasSelection || sourceDocx || xlsxFile || analysis.issues.length || analysis.unnumbered.length || analysis.ignored.length" type="button" color="neutral" variant="ghost" label="Очистить" @click="clearSelection" />
               <UButton
                 type="submit"
                 size="lg"
@@ -529,7 +538,7 @@ onMounted(async () => {
             <div class="flex items-center gap-4 rounded-xl border border-default p-4">
               <span class="flex size-8 shrink-0 items-center justify-center rounded-full ring-1 ring-default">2</span>
               <span class="flex size-12 shrink-0 items-center justify-center rounded-xl border border-default"><UIcon name="i-lucide-file-spreadsheet" class="size-6" /></span>
-              <div><h3 class="font-semibold text-highlighted">Добавьте сводную таблицу, если она нужна</h3><p class="text-sm text-muted">Загрузите XLSX. В DOCX после заголовка сводной таблицы должен быть пустой абзац с разрывом раздела. Книга подготавливается к печати и вставляется в этот раздел альбомными страницами A3.</p></div>
+              <div><h3 class="font-semibold text-highlighted">Добавьте сводную таблицу, если она нужна</h3><p class="text-sm text-muted">Загрузите XLSX. Если в Word нет раздела для таблицы, КАЦ добавит его в конец документа перед прайс-листами. Страницы таблицы будут в альбомном формате A3.</p></div>
             </div>
             <div class="flex items-center gap-4 rounded-xl border border-default p-4">
               <span class="flex size-8 shrink-0 items-center justify-center rounded-full ring-1 ring-default">3</span>
@@ -550,6 +559,7 @@ onMounted(async () => {
             <li>Папка раздела называется «Раздел N - Название».</li>
             <li>PDF лежат прямо в папке раздела; подпапки «арх» и «Картинки» не учитываются.</li>
             <li>Имя файла начинается с номера КП: «КП 1.1 …». Номера в разделе не повторяются.</li>
+            <li>При полной пересборке страницы КП в рабочей копии Word заменяются страницами выбранных PDF.</li>
             <li>Разделы без PDF пропускаются и перечисляются отдельно.</li>
           </ul>
           <p class="mt-4 text-sm text-muted">После сборки можно скачать готовый PDF. Если добавили сводную таблицу, также будет доступен подготовленный XLSX.</p>

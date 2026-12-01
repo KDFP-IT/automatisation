@@ -11,6 +11,7 @@ export function emptyAnalysis() {
     ignored: [],
     letters: [],
     skipped: [],
+    unnumbered: [],
     issues: []
   }
 }
@@ -62,7 +63,7 @@ export function analyse(files) {
     const folderKey = parts.slice(0, -1).join('/')
     const offer = name.match(OFFER)
     if (!offer) {
-      result.issues.push(`В разделе ${number} файл «${name}» не начинается с номера КП (например, «КП 1.1»).`)
+      result.unnumbered.push({ path: entry.path, message: `В разделе ${number} файл «${name}» не начинается с номера КП (например, «КП 1.1»).` })
       continue
     }
 
