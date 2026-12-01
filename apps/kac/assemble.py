@@ -288,6 +288,7 @@ def appendix_heading(title, template):
         section_type.set(qname("w", "val"), "nextPage")
     attach_section(heading, section)
     props = heading.find("w:pPr", NS)
+    xml.SubElement(props, qname("w", "spacing"), {qname("w", "before"): "6000"})
     xml.SubElement(props, qname("w", "jc"), {qname("w", "val"): "center"})
     xml.SubElement(props, qname("w", "outlineLvl"), {qname("w", "val"): "0"})
     props.remove(section)
