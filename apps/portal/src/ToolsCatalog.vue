@@ -6,6 +6,7 @@ const meta={
  bookmarks:{icon:'i-lucide-bookmark',description:'Создайте удобную навигацию по листам чертежей.',category:'documents'},
  signatures:{icon:'i-lucide-file-signature',description:'Найдите подписи и проверьте список подписантов.',category:'documents'},
  kac:{icon:'i-lucide-folder-cog',description:'Соберите основной документ и коммерческие предложения.',category:'documents'},
+ pd:{icon:'i-lucide-file-text',description:'Проверьте и исправьте оформление DOCX по шаблону КДФП.',category:'documents'},
  trench:{icon:'i-lucide-ruler',description:'Трассы, колодцы и объёмы земляных работ.',category:'calculations'}
 }
 const filters=[{label:'Все инструменты',value:'all'},{label:'Документы',value:'documents'},{label:'Расчёты',value:'calculations'}]
@@ -22,7 +23,16 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
 <Transition name="catalog-filter" mode="out-in">
 <div :key="category" class="mt-7 grid gap-6 md:grid-cols-2 xl:grid-cols-3">
 <article v-for="tool in cards" :key="tool.id" class="tool-card relative flex min-h-64 flex-col overflow-hidden rounded-xl border border-default bg-default p-6">
-<div aria-hidden="true" class="card-art pointer-events-none" :class="'card-art-'+tool.id"></div>
+<div aria-hidden="true" class="card-art pointer-events-none" :class="'card-art-'+tool.id">
+  <div v-if="tool.id === 'pd'" class="pd-art">
+    <div class="pd-art-sheet">
+      <span class="pd-art-heading"></span>
+      <span class="pd-art-lines"></span>
+      <span class="pd-art-table"></span>
+    </div>
+    <div class="pd-art-styles"><b>Aa</b><span></span><span></span></div>
+  </div>
+</div>
 <UIcon :name="tool.icon" class="relative mb-5 size-10 text-primary" />
 <h2 class="relative text-xl font-bold text-highlighted">{{tool.title}}</h2>
 <p class="relative mb-6 mt-2 max-w-sm text-sm leading-relaxed text-muted">{{tool.description}}</p>
@@ -48,6 +58,20 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
 .card-art-signatures { --art-position:100% 0%; }
 .card-art-kac { --art-position:0% 100%; }
 .card-art-trench { --art-position:100% 100%; }
+.card-art-pd { background: linear-gradient(145deg, #f4f5f4 12%, #e5eef8 72%, #d7e5f5); }
+.card-art-pd::before { content:none; }
+.pd-art { position:absolute; width:clamp(170px, 76cqw, 245px); height:174px; top:50%; right:3%; transform:translateY(-50%); }
+.pd-art-sheet,.pd-art-styles { position:absolute; background:#fff; border:1px solid #748699; box-shadow:0 6px 12px #343b3f18; }
+.pd-art-sheet { inset:2px 18% 0 15%; padding:21px 16px 16px; border-radius:10px; transform:rotate(-8deg); }
+.pd-art-sheet span { display:block; }
+.pd-art-heading { width:73%; height:9px; border-radius:3px; background:#215a9f; }
+.pd-art-lines { margin-top:12px; height:37px; background:repeating-linear-gradient(to bottom,#687582 0 5px,transparent 5px 12px); }
+.pd-art-table { margin-top:12px; height:49px; border:1px solid #687582; border-radius:3px; background:linear-gradient(#d6e5f8 0 13px,transparent 13px),repeating-linear-gradient(to bottom,transparent 0 15px,#687582 15px 16px),linear-gradient(to right,transparent 48%,#687582 48% 49%,transparent 49%); }
+.pd-art-styles { right:0; top:57px; width:34%; padding:9px 10px 12px; border-radius:8px; transform:rotate(7deg); }
+.pd-art-styles b { display:block; margin-bottom:5px; color:#215a9f; font-size:26px; line-height:1.15; }
+.pd-art-styles span { display:block; height:4px; background:#687582; border-radius:2px; margin-top:5px; }
+.pd-art-styles span:last-child { width:65%; }
+
 .card-art-signatures::before,.card-art-kac::before { right:-25px; }
 .tool-card h2,.tool-card p { max-width:72%; }
 .tool-card p { font-weight:600;color:var(--ui-text);text-shadow:0 1px 4px white,0 0 10px white; }

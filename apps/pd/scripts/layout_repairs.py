@@ -1,0 +1,759 @@
+import re
+from copy import deepcopy
+from zipfile import ZipFile
+
+import pdfplumber
+import check_pd as core
+
+
+def norm(text):
+    return "".join(text.casefold().split())
+
+
+def correct_repeated_data_row(table):
+    rows = table.findall(core.w("tr"))
+    headers = sorted(core.first_header_rows(rows))
+    if len(headers) < 2 or headers[-1] + 1 >= len(rows):
+        return False
+    last_header = rows[headers[-1]]
+    first_data = rows[headers[-1] + 1]
+    if is_number_row(last_header, len(core.xp(table, "./w:tblGrid/w:gridCol"))):
+        return False
+    for row, expected in ((last_header, "1"), (first_data, "2")):
+        cells = row.findall(core.w("tc"))
+        if len(cells) < 2 or core.flat(core.plain(cells[0])) != expected:
+            return False
+        if not any(re.search(r"[А-Яа-яЁёA-Za-z]{4,}", core.plain(cell)) for cell in cells[1:]):
+            return False
+    flag = core.one(last_header, "./w:trPr/w:tblHeader")
+    if flag is None:
+        return False
+    flag.getparent().remove(flag)
+    return True
+
+
+def titles_and_refs(source, output, sizes=(16, 16)):
+    with ZipFile(source) as archive:
+        tree = core.read(archive, core.MAIN)
+        names = []
+        for index, table in enumerate(core.xp(tree, "./w:body/w:tbl")[:2]):
+            lines = core.object_title_paragraphs(table)
+            names.append(core.title_text(lines))
+            for p in lines:
+                for run in core.xp(p, "./w:r[w:t]"):
+                    props = run.find(core.w("rPr"))
+                    if props is None:
+                        props = core.ET.Element(core.w("rPr"))
+                        run.insert(0, props)
+                    for tag in ("sz", "szCs"):
+                        core.replace_child(props, tag, core.property_node(tag,str(2 * sizes[index])),
+                                           ("szCs","highlight","u","lang"))
+        for p in core.xp(tree, "./w:body/w:p|./w:body/w:tbl/w:tr[1]/w:tc/w:p"):
+            if core.is_continuation_title(p):
+                format_continuation(p)
+                if p.getparent().tag == core.w("body") and core.next_table(p) is not None:
+                    core.set_property(p,"keepNext",core.property_node("keepNext","1"))
+                    previous = core.neighbor(p,-1)
+                    if not core.page_break(previous):
+                        core.set_property(p,"pageBreakBefore",core.property_node("pageBreakBefore","1"))
+        for caption in core.xp(tree, "./w:body/w:p[w:pPr/w:pStyle[@w:val='CtrlAltT']]"):
+            table = core.next_table(caption)
+            if table is not None:
+                correct_repeated_data_row(table)
+        reused = trim_existing_continuations(tree)
+        core.write_package(archive, output, {core.MAIN: core.serialize(tree)})
+    return names, reused
+
+
+CROSS_REFERENCE = re.compile(
+    r"\b(?P<kind>таблиц[аеуы]|рисун(?:ок|ке|ку|ка|ком))\s+(?P<number>\d+(?:\.\d+)*)(?![\d]|\.\d)",
+    re.I,
+)
+
+
+def caption_targets(tree, rendered):
+    captions = {}
+    for paragraph in core.xp(tree, "./w:body/w:p[w:pPr/w:pStyle[@w:val='CtrlAltT' or @w:val='CtrlAltR']]"):
+        kind = "таблица" if core.style(paragraph) == "CtrlAltT" else "рисунок"
+        text = norm(core.plain(paragraph)).lstrip("–-—‒−")
+        literal = re.match(kind + r"(\d+(?:\.\d+)*)(?=[–—‒−-])", text)
+        number = literal[1] if literal else None
+        if not number and text:
+            pattern = kind + r"(\d+(?:\.\d+)*?)[–—‒−-]?" + re.escape(text[:40])
+            hits = set(re.findall(pattern, rendered))
+            if len(hits) == 1:
+                number = hits.pop()
+        if number:
+            captions.setdefault((kind, number), []).append((paragraph, literal is not None))
+    return captions
+
+
+def align_table_numbers(source, word_pdf, libreoffice_pdf, output):
+    """Keep Word's table labels when editor-specific list restarts disagree."""
+    def rendered_numbers(pdf):
+        with pdfplumber.open(pdf) as document:
+            text = " ".join(page.extract_text() or "" for page in document.pages)
+        return norm(text)
+
+    def number_for(text, caption):
+        prefix = norm(core.plain(caption)).lstrip("–-—‒−")
+        if not prefix:
+            return None
+        pattern = r"таблица(\d+(?:\.\d+)*?)[–—‒−-]?" + re.escape(prefix[:55])
+        matches = set(re.findall(pattern, text))
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    with ZipFile(source) as archive:
+        tree = core.read(archive, core.MAIN)
+        numbering = core.read(archive, core.NUMBERING)
+        groups = {}
+        for caption in core.xp(tree, "./w:body/w:p[w:pPr/w:pStyle[@w:val='CtrlAltT']/../w:numPr]"):
+            props = core.one(caption, "./w:pPr/w:numPr")
+            num_id = core.one(props, "./w:numId/@w:val", "")
+            if num_id.isascii() and num_id.isdecimal() and num_id != "0":
+                groups.setdefault(num_id, []).append((caption, props))
+        if not groups:
+            return 0
+        word, libreoffice = rendered_numbers(word_pdf), rendered_numbers(libreoffice_pdf)
+        abstracts = {core.val(elem, "abstractNumId"): elem for elem in numbering.findall(core.w("abstractNum"))}
+        nums = {core.val(elem, "numId"): elem for elem in numbering.findall(core.w("num"))}
+        next_abstract = max(map(int, abstracts), default=-1) + 1
+        next_num = max(map(int, nums), default=0) + 1
+        first_num = next(iter(nums.values()))
+        changed = 0
+        for num_id, captions in groups.items():
+            numbers = [(number_for(word, caption), number_for(libreoffice, caption)) for caption, _ in captions]
+            if any(not a or not b for a, b in numbers) or all(a == b for a, b in numbers):
+                continue
+            num = nums.get(num_id)
+            if num is None:
+                continue
+            abstract = abstracts.get(core.one(num, "./w:abstractNumId/@w:val"))
+            if abstract is None:
+                continue
+            levels = []
+            for _, props in captions:
+                level = core.one(props, "./w:ilvl/@w:val", "0")
+                definition = core.one(num, f"./w:lvlOverride[@w:ilvl='{int(level)}']/w:lvl")
+                if definition is None:
+                    definition = core.one(abstract, f"./w:lvl[@w:ilvl='{int(level)}']")
+                if definition is None or core.one(definition, "./w:numFmt/@w:val") != "decimal":
+                    break
+                levels.append(definition)
+            if len(levels) != len(captions):
+                continue
+            for (_, props), (number, _), definition in zip(captions, numbers, levels):
+                level = deepcopy(definition)
+                level.set(core.w("ilvl"), "0")
+                for tag in ("lvlRestart", "pStyle"):
+                    child = level.find(core.w(tag))
+                    if child is not None:
+                        level.remove(child)
+                prefix, _, index = number.rpartition(".")
+                lvl_text = f"Таблица {prefix}.%1" if prefix else "Таблица %1"
+                core.replace_child(level, "lvlText", core.property_node("lvlText", lvl_text), ("lvlJc","pPr","rPr"))
+                core.replace_child(level, "start", core.property_node("start", index), ("numFmt","suff","lvlText"))
+                abstract_id = str(next_abstract)
+                new_abstract = core.ET.Element(core.w("abstractNum"), {core.w("abstractNumId"): abstract_id})
+                new_abstract.append(level)
+                first_num.addprevious(new_abstract)
+                new_num = core.ET.Element(core.w("num"), {core.w("numId"): str(next_num)})
+                new_num.append(core.property_node("abstractNumId", abstract_id))
+                tail = numbering.find(core.w("numIdMacAtCleanup"))
+                numbering.insert(len(numbering) if tail is None else numbering.index(tail), new_num)
+                core.replace_child(props, "ilvl", core.property_node("ilvl", "0"), ("numId",))
+                core.one(props, "./w:numId").set(core.w("val"), str(next_num))
+                next_abstract += 1
+                next_num += 1
+                changed += 1
+        if changed:
+            core.write_package(archive, output, {
+                core.MAIN: core.serialize(tree), core.NUMBERING: core.serialize(numbering),
+            })
+        return changed
+
+
+def create_plain_references(tree, captions):
+    bookmarks = core.xp(tree, ".//w:bookmarkStart")
+    used_ids = {core.val(b, "id") for b in bookmarks}
+    used_names = {core.val(b, "name") for b in bookmarks}
+    anchors = {}
+    count = 0
+    for p in core.xp(tree, "./w:body/w:p[w:pPr/w:pStyle[@w:val='CtrlAlt0']]"):
+        if core.xp(p, ".//w:fldChar|.//w:instrText"):
+            continue
+        for nodes in core.plain_run_groups(p):
+            text = "".join(node.text or "" for node in nodes)
+            edits = []
+            for match in CROSS_REFERENCE.finditer(text):
+                kind = "таблица" if match["kind"].casefold().startswith("таблиц") else "рисунок"
+                targets = captions.get((kind, match["number"]), [])
+                if len(targets) != 1:
+                    continue
+                paragraph, literal = targets[0]
+                edits.append((match.start("number"),match.end("number"),paragraph,literal))
+            if not edits:
+                continue
+            # Keep each number's original character formatting in the new field.
+            boundaries = []
+            offset = 0
+            for node in nodes:
+                end = offset + len(node.text or "")
+                boundaries.append((offset,end,node))
+                offset = end
+            for left,right,caption,literal in reversed(edits):
+                involved = [(start,end,node) for start,end,node in boundaries if start < right and end > left]
+                if not involved or any(len(node.getparent().findall(core.w("t"))) != 1 for _,_,node in involved):
+                    continue
+                if caption not in anchors:
+                    serial = 1
+                    while str(serial) in used_ids or f"_KdfpRef{serial}" in used_names:
+                        serial += 1
+                    anchor = f"_KdfpRef{serial}"
+                    used_ids.add(str(serial))
+                    used_names.add(anchor)
+                    start = core.ET.Element(core.w("bookmarkStart"), {
+                        core.w("id"):str(serial), core.w("name"):anchor,
+                    })
+                    caption.insert(1 if caption.find(core.w("pPr")) is not None else 0,start)
+                    core.ET.SubElement(caption,core.w("bookmarkEnd"),{core.w("id"):str(serial)})
+                    anchors[caption] = anchor
+                anchor = anchors[caption]
+                field = (core.ET.Element(core.w("hyperlink"),{core.w("anchor"):anchor})
+                         if literal else core.ET.Element(core.w("fldSimple"),{
+                             core.w("instr"):f" REF {anchor} \\h \\r \\t ",
+                         }))
+                first_run = involved[0][2].getparent()
+                first_run.addnext(field)
+                for start,end,node in involved:
+                    text = node.text or ""
+                    selected = deepcopy(node.getparent())
+                    core.one(selected, "./w:t").text = text[max(left-start,0):right-start]
+                    field.append(selected)
+                    if end > right and text[right-start:]:
+                        tail = deepcopy(node.getparent())
+                        core.one(tail, "./w:t").text = text[right-start:]
+                        field.addnext(tail)
+                    node.text = text[:max(left-start,0)]
+                    node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                    if end > right and text[right-start:]:
+                        core.one(tail, "./w:t").set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                count += 1
+    return count
+
+
+def repair_references(source, pdf_path, output):
+    with pdfplumber.open(pdf_path) as pdf:
+        body = "\n".join(norm(p.extract_text() or "") for p in pdf.pages)
+    with ZipFile(source) as archive:
+        tree = core.read(archive, core.MAIN)
+        captions = caption_targets(tree, body)
+        numbers = {}
+        for (_,number), targets in captions.items():
+            for paragraph,_ in targets:
+                for bookmark in core.xp(paragraph, "./w:bookmarkStart"):
+                    numbers[core.val(bookmark,"name")] = number
+
+        missing = core.broken_link_names(tree)
+        instructions = " ".join(core.xp(tree,".//w:instrText/text()|.//w:fldSimple/@w:instr"))
+        uses = re.findall(r"\bREF\s+([A-Za-z_][A-Za-z0-9_]*)",instructions)
+        recovered, static = [], []
+
+        def link(paragraph, instruction, runs):
+            ref = re.search(r"\bREF\s+(\w+)", instruction)
+            if not ref or ref[1].startswith("_KdfpRef") or "\\t" not in instruction:
+                return None
+            if len(runs) != 1 or len(core.xp(runs[0],"./w:t")) != 1:
+                return None
+            name = ref[1]
+            if name in missing and name not in numbers:
+                cached = core.flat(core.plain(runs[0]))
+                if not re.fullmatch(r"\d+(?:\.\d+)*",cached):
+                    return None
+                kinds = {"таблица" if m["kind"].casefold().startswith("таблиц") else "рисунок"
+                         for m in CROSS_REFERENCE.finditer(core.plain(paragraph)) if m["number"]==cached}
+                choices = [p for kind in kinds for p,_ in captions.get((kind,cached),[])]
+                if len(kinds)==1 and len(choices)==1 and uses.count(name)==1:
+                    core.add_paragraph_bookmark(tree,choices[0],name)
+                    numbers[name] = cached
+                    recovered.append((name,cached))
+                else:
+                    static.append((name,cached))
+                    return deepcopy(runs[0])
+            if name not in numbers:
+                return None
+            hyperlink = core.ET.Element(core.w("hyperlink"), {core.w("anchor"):name})
+            run = deepcopy(runs[0])
+            core.one(run,"./w:t").text = numbers[ref[1]]
+            hyperlink.append(run)
+            return hyperlink
+
+        count = 0
+        for p in core.xp(tree,"./w:body/w:p"):
+            for field in core.xp(p,"./w:fldSimple"):
+                replacement = link(p,core.val(field,"instr") or "",core.xp(field,"./w:r"))
+                if replacement is not None:
+                    p.replace(field,replacement)
+                    count += 1
+            start = None
+            for run in core.xp(p,"./w:r"):
+                action = core.val(core.one(run,"./w:fldChar"),"fldCharType")
+                if action == "begin":
+                    start, instruction, values, separated = run, "", [], False
+                elif start is not None and action == "separate":
+                    separated = True
+                elif start is not None and action == "end":
+                    chunk = list(p)[p.index(start):p.index(run)+1]
+                    if all(x.tag == core.w("r") and not core.xp(x,"./*[not(self::w:rPr or self::w:t or self::w:fldChar or self::w:instrText)]") for x in chunk):
+                        replacement = link(p,instruction,values)
+                        previous = start.getprevious()
+                        if replacement is None and not values and previous is not None and previous.tag == core.w("r"):
+                            # A literal number can precede a REF with an empty cache.
+                            # Keep its formatting and target, but print the number only once.
+                            ref = re.search(r"\bREF\s+(\w+)",instruction)
+                            text = core.plain(previous)
+                            simple = not core.xp(previous,"./*[not(self::w:rPr or self::w:t)]")
+                            if (ref and "\\t" in instruction and simple and len(core.xp(previous,"./w:t"))==1
+                                    and text and numbers.get(ref[1]) == text):
+                                replacement = core.ET.Element(core.w("hyperlink"),{core.w("anchor"):ref[1]})
+                                replacement.append(deepcopy(previous))
+                                chunk.insert(0,previous)
+                        if replacement is not None:
+                            start.addprevious(replacement)
+                            for item in chunk:
+                                p.remove(item)
+                            count += 1
+                    start = None
+                elif start is not None and separated and core.plain(run):
+                    values.append(run)
+                elif start is not None and not separated:
+                    instruction += "".join(core.xp(run,"./w:instrText/text()"))
+        created = create_plain_references(tree, captions)
+        if count or created:
+            core.write_package(archive,output,{core.MAIN:core.serialize(tree)})
+    return count, created, recovered, static
+
+
+def format_continuation(paragraph):
+    core.set_property(paragraph, "pStyle", core.property_node("pStyle", "CtrlAlt0"))
+    core.set_property(paragraph, "jc", core.property_node("jc","left"))
+    core.set_property(paragraph, "ind", core.ET.Element(core.w("ind"), {
+        core.w("firstLine"):"0", core.w("left"):"0", core.w("right"):"0",
+    }))
+    for run in core.xp(paragraph, "./w:r[w:t]"):
+        props = run.find(core.w("rPr"))
+        if props is None:
+            props = core.ET.Element(core.w("rPr"))
+            run.insert(0,props)
+        for override in core.xp(props, "./w:b|./w:bCs|./w:rFonts|./w:sz|./w:szCs"):
+            props.remove(override)
+        for tag in ("i","iCs"):
+            core.replace_child(props,tag,core.property_node(tag,"1"),
+                               ("iCs","color","sz","szCs","lang"))
+
+
+def visible_title(pdf_path, page, index, name, size):
+    import pypdfium2
+
+    title = norm(name)
+    if not title:
+        return False
+    stream = []
+    chars = []
+    for char in page.chars:
+        if abs(char["size"]-size) < .1:
+            for letter in norm(char["text"]):
+                stream.append(letter)
+                chars.append(char)
+    start = "".join(stream).find(title)
+    if start < 0:
+        return False
+    # A Word PDF can retain text from a cropped title cell in its text layer.
+    # Check that each line also contains visible ink in the rendered page.
+    lines = {}
+    for char in chars[start:start+len(title)]:
+        if char["text"].isalnum():
+            lines.setdefault(round(char["top"]), []).append(char)
+    with pypdfium2.PdfDocument(pdf_path) as images:
+        pdf_page = images[index]
+        scale = 1.5
+        bitmap = pdf_page.render(scale=scale)
+        raster = bitmap.to_pil().convert("L")
+        try:
+            for line in lines.values():
+                visible = 0
+                for c in line:
+                    rect = (int(c["x0"]*scale),int(c["top"]*scale),
+                            round(c["x1"]*scale),round(c["bottom"]*scale))
+                    ink = raster.crop(rect).histogram()
+                    visible += sum(ink[:185]) >= 4
+                if visible < len(line) * .8:
+                    return False
+        finally:
+            bitmap.close()
+            pdf_page.close()
+    return bool(lines)
+
+
+def title_overflows(pdf_path, source, index, name, size):
+    """Check analogous opening leaf before trying the 14 pt fallback."""
+    if not name:
+        return False
+    with ZipFile(source) as archive:
+        tree = core.read(archive, core.MAIN)
+        table = core.xp(tree,"./w:body/w:tbl")[index]
+        dates = [core.plain(p) for p in core.xp(table,"./w:tr/w:tc/w:p")
+                 if "КЕМЕРОВО" in core.title(p)]
+    if len(dates) != 1:
+        return False
+    with pdfplumber.open(pdf_path) as pdf:
+        if index+1 >= len(pdf.pages):
+            return False
+        page = pdf.pages[index]
+        current = norm(page.extract_text() or "")
+        following = norm(pdf.pages[index+1].extract_text() or "")
+        date = norm(dates[0])
+        prefix = norm(name)[:45]
+        return prefix in current and (
+            (date not in current and date in following) or not visible_title(pdf_path,page,index,name,size)
+        )
+
+
+def verify(pdf_path, names, sizes=(16,16)):
+    errors = []
+    with pdfplumber.open(pdf_path) as pdf:
+        for i, name in enumerate(names):
+            if i>=len(pdf.pages) or not visible_title(pdf_path,pdf.pages[i],i,name,sizes[i]):
+                errors.append(f"Название объекта на листе {i+1} видно не полностью в {sizes[i]} пт.")
+        for i, page in enumerate(pdf.pages, 1):
+            for line in page.extract_text_lines(return_chars=True):
+                if re.match(r"^Продолжение таблицы\s+\d", line["text"].strip(), re.I):
+                    if line["x0"] > page.width * .25 or not any(
+                        "italic" in char["fontname"].lower() or "oblique" in char["fontname"].lower()
+                        for char in line["chars"]
+                    ):
+                        errors.append(f"Лист {i}: подпись продолжения должна быть слева, курсивом.")
+            if re.search(r"\b(?:таблиц[еуы]|рисунк[еуам])\s+(?:Таблица|Рисунок)\s+\d", page.extract_text() or "", re.I):
+                errors.append(f"Дублированная подпись в перекрёстной ссылке, лист {i}.")
+    return errors
+
+
+def is_number_row(row, count):
+    cells = row.findall(core.w("tc"))
+    return len(cells) == count and [core.flat(core.plain(c)) for c in cells] == [
+        str(i) for i in range(1, count+1)
+    ]
+
+
+def trim_existing_continuations(tree):
+    changed = 0
+    previous = None
+    for table in core.xp(tree, "./w:body/w:tbl"):
+        rows = table.findall(core.w("tr"))
+        if not rows:
+            previous = None
+            continue
+        preceding = table.getprevious()
+        caption_row = core.title(rows[0]).startswith("ПРОДОЛЖЕНИЕ ТАБЛИЦЫ ")
+        caption = caption_row or (preceding is not None and preceding.tag == core.w("p")
+                                  and core.title(preceding).startswith("ПРОДОЛЖЕНИЕ ТАБЛИЦЫ "))
+        grid = core.xp(table, "./w:tblGrid/w:gridCol")
+        if not caption:
+            previous = None
+            if preceding is not None and core.style(preceding) == "CtrlAltT":
+                for i, row in enumerate(rows[:5]):
+                    if is_number_row(row, len(grid)) and i > 0:
+                        previous = rows[:i]
+                        break
+            continue
+        if not previous:
+            continue
+        start = int(caption_row)
+        headers = rows[start:start+len(previous)]
+        number_at = start + len(previous)
+        if number_at >= len(rows) or not is_number_row(rows[number_at], len(grid)):
+            continue
+        def content(row):
+            return [(core.flat(core.plain(cell)), core.protected(cell)[3])
+                    for cell in row.findall(core.w("tc"))]
+        if [content(row) for row in headers] != [content(row) for row in previous]:
+            continue
+        if any(core.xp(row, ".//w:bookmarkStart|.//w:bookmarkEnd|.//w:fldChar|.//w:fldSimple|.//w:drawing|.//w:commentReference|.//w:commentRangeStart|.//w:commentRangeEnd")
+               for row in headers):
+            continue
+        for row in headers:
+            table.remove(row)
+        changed += 1
+    return changed
+
+
+def add_number_row(table, headers, sample):
+    grid = core.xp(table,"./w:tblGrid/w:gridCol")
+    if len(grid) < 2:
+        return False
+    rows = table.findall(core.w("tr"))
+    if any(is_number_row(rows[i], len(grid)) for i in headers):
+        return True
+    row = deepcopy(sample)
+    for cell in row.findall(core.w("tc")):
+        row.remove(cell)
+    sample_cell = sample.find(core.w("tc"))
+    for number, column in enumerate(grid, 1):
+        cell = deepcopy(sample_cell)
+        width = core.one(cell, "./w:tcPr/w:tcW")
+        width.set(core.w("w"),core.val(column,"w"))
+        width.set(core.w("type"),"dxa")
+        for marker in core.xp(cell,".//w:commentRangeStart|.//w:commentRangeEnd|.//w:commentReference"):
+            marker.getparent().remove(marker)
+        core.one(cell, ".//w:t").text = str(number)
+        row.append(cell)
+    for element in row.iter():
+        for attr in list(element.attrib):
+            if attr.endswith(("}paraId","}textId")):
+                del element.attrib[attr]
+    rows[headers[-1]].addnext(row)
+    return True
+
+
+def template_number_row():
+    with ZipFile(core.TEMPLATE) as archive:
+        tree = core.read(archive, core.MAIN)
+    for p in core.xp(tree, "./w:body/w:p"):
+        if core.title(p).startswith("ПРОДОЛЖЕНИЕ ТАБЛИЦЫ"):
+            table = core.next_table(p)
+            if table is not None:
+                for row in table.findall(core.w("tr")):
+                    if is_number_row(row, len(core.xp(table,"./w:tblGrid/w:gridCol"))):
+                        return row
+    raise ValueError("В шаблоне не найдена строка нумерации граф.")
+
+
+def repeat_header(row):
+    props = row.find(core.w("trPr"))
+    if props is None:
+        props = core.ET.Element(core.w("trPr"))
+        row.insert(0, props)
+    core.replace_child(props, "tblHeader", core.property_node("tblHeader","1"),
+                       ("tblCellSpacing","jc","hidden","ins","del","trPrChange"))
+
+
+def repeated_caption(caption, table):
+    row = core.ET.Element(core.w("tr"))
+    repeat_header(row)
+    cell = core.ET.SubElement(row,core.w("tc"))
+    props = core.ET.SubElement(cell,core.w("tcPr"))
+    columns = core.xp(table,"./w:tblGrid/w:gridCol")
+    core.ET.SubElement(props,core.w("tcW"), {
+        core.w("w"): str(sum(int(core.val(col,"w")) for col in columns)), core.w("type"): "dxa",
+    })
+    core.ET.SubElement(props,core.w("gridSpan"),{core.w("val"):str(len(columns))})
+    borders = core.ET.SubElement(props,core.w("tcBorders"))
+    for name in ("top","left","bottom","right"):
+        core.ET.SubElement(borders,core.w(name),{core.w("val"):"nil"})
+    for key in ("pageBreakBefore","keepNext"):
+        marker = core.one(caption,f"./w:pPr/w:{key}")
+        if marker is not None:
+            marker.getparent().remove(marker)
+    cell.append(caption)
+    return row
+
+
+def split_continuations(source, pdf_path, output, prepare=False):
+    with pdfplumber.open(pdf_path) as pdf:
+        pages = [(norm(page.extract_text() or ""), page.extract_words(),
+                  norm(page.crop((max(0, page.width * 0.045),65,135,page.height-75)).extract_text() or ""))
+                 for page in pdf.pages]
+    labels = []
+    sample_number_row = template_number_row()
+    with ZipFile(source) as archive:
+        tree = core.read(archive, core.MAIN)
+        for title in core.xp(tree, "./w:body/w:p"):
+            if core.style(title) != "CtrlAltT":
+                continue
+            table = core.next_table(title)
+            if table is None:
+                continue
+            rows = table.findall(core.w("tr"))
+            if not rows:
+                continue
+            headers = sorted(core.first_header_rows(rows))
+            if not headers or headers != list(range(len(headers))):
+                continue
+            grid_count = len(core.xp(table, "./w:tblGrid/w:gridCol"))
+            numbered_headers = [i for i in headers if is_number_row(rows[i], grid_count)]
+            repeat_full_header = len(headers) - len(numbered_headers) > 4
+            heading = norm(core.plain(title)).strip("–-‒—")
+            pattern = r"таблица(\d+(?:\.\d+)*)[–—‒−-]?" + re.escape(heading[:55])
+            starts = [i for i,(text,_,_) in enumerate(pages) if re.search(pattern,text)]
+            if len(starts) != 1:
+                continue
+            start = starts[0]
+            phrases = [norm(core.plain(p)) for p in core.xp(rows[0], ".//w:p")]
+            phrases += [norm(" ".join(core.flat(core.plain(p)).split()[:2]))
+                        for p in core.xp(rows[0], ".//w:p")]
+            phrases += [norm(word) for p in core.xp(rows[0], ".//w:p")
+                        for word in re.findall(r"[А-Яа-яЁё]{9,}",core.plain(p))]
+            anchor = next((p for p in phrases if len(p)>=9 and p in pages[start][0]
+                           and start+1<len(pages) and p in pages[start+1][0]), "")
+            if not anchor:
+                continue
+            number = re.search(pattern, pages[start][0])
+            if not number:
+                continue
+            ids = {core.flat(core.plain(row.find(core.w("tc")))):i
+                   for i,row in enumerate(rows) if i not in headers and row.find(core.w("tc")) is not None}
+            data_starts = {index for token, index in ids.items() if token.isdigit()}
+            cuts = []
+            first_row_on_next_page = False
+            for text, words, left_text in pages[start+1:]:
+                if anchor not in text:
+                    break
+                tokens = [w["text"] for w in words if 60 < w["x0"] < 77 and 65 < w["top"] < 740
+                          and w["text"].isdigit() and w["text"] in ids]
+                if tokens and data_starts:
+                    cut = ids[tokens[0]]
+                elif not data_starts:
+                    hits = [index for value, index in ids.items()
+                            if len(norm(value)) >= 12 and norm(value)[:16] in left_text]
+                    if not hits:
+                        cuts = []
+                        break
+                    cut = min(hits)
+                else:
+                    # A continuation can start with totals or a merged summary
+                    # that has no numeric identifier in the first column.
+                    hits = []
+                    for index, row in enumerate(rows):
+                        if index <= (cuts[-1] if cuts else len(headers)):
+                            continue
+                        for cell in row.findall(core.w("tc")):
+                            value = norm(core.plain(cell))
+                            if len(value)>=18 and value[:18] in text:
+                                hits.append(index)
+                                break
+                    if not hits:
+                        break
+                    cut = min(hits)
+                while cut>len(headers) and core.xp(rows[cut],".//w:vMerge[not(@w:val='restart')]"):
+                    cut -= 1
+                if not cuts and len(rows) > 30 and core.xp(table, ".//w:vMerge"):
+                    # The old table otherwise may spill the tail of a merged group
+                    # onto a page before the first continuation caption.
+                    # Start the continuation with that complete group.
+                    earlier = cut - 1
+                    while earlier > len(headers) and (earlier not in data_starts or core.xp(rows[earlier], ".//w:vMerge[not(@w:val='restart')]")):
+                        earlier -= 1
+                    if earlier > (cuts[-1] if cuts else len(headers)):
+                        cut = earlier
+                if not prepare and (len(headers) >= 3 or (first_row_on_next_page and not cuts)) and cut - 1 in data_starts:
+                    previous = cut - 1
+                    if previous > (cuts[-1] if cuts else len(headers)) and not core.xp(
+                        rows[previous], ".//w:vMerge[not(@w:val='restart')]"
+                    ):
+                        cut = previous
+                if cut <= (cuts[-1] if cuts else len(headers)):
+                    if not cuts and cut == len(headers) and not core.xp(table,".//w:vMerge"):
+                        first_row_on_next_page = True
+                    continue
+                cuts.append(cut)
+            if (not cuts and not first_row_on_next_page) or core.xp(table,"./w:tblPr/w:tblpPr"):
+                continue
+            if any(core.xp(rows[i],".//w:bookmarkStart|.//w:bookmarkEnd|.//w:fldChar|.//w:fldSimple|.//w:drawing|.//w:commentReference") for i in headers):
+                continue
+            if prepare:
+                if not add_number_row(table, headers, sample_number_row):
+                    continue
+                if first_row_on_next_page or (cuts[0] == len(headers)+1 and not core.xp(table, ".//w:vMerge")):
+                    core.set_property(title, "pageBreakBefore", core.property_node("pageBreakBefore", "1"))
+                    core.set_property(title, "keepNext", core.property_node("keepNext", "1"))
+                    for row in rows[len(headers):]:
+                        core.keep_table_row(row)
+                labels.append((core.flat(core.plain(title)),number[1],0,anchor))
+                continue
+            # Long merged tables can gain pages after the caption is added.
+            # Put the caption and numbered header into the repeated block so
+            # Word itself repeats them on every actual overflow page.
+            if not numbered_headers:
+                continue
+            if first_row_on_next_page:
+                # The numbering row may change where Word puts the caption.
+                # Place the caption and table at the start of the first data page.
+                core.set_property(title, "pageBreakBefore", core.property_node("pageBreakBefore","1"))
+                core.set_property(title, "keepNext", core.property_node("keepNext","1"))
+            continuation_headers = headers if repeat_full_header else numbered_headers
+            repeating = bool(core.xp(table, ".//w:vMerge")) and (len(rows) > 30 or len(cuts) >= 5)
+            if repeating:
+                cuts = cuts[:1]
+            current = table
+            for a,b in zip(cuts,cuts[1:]+[len(rows)]):
+                caption = core.new_para("CtrlAlt0")
+                for prop,value in (("pageBreakBefore","1"),("keepNext","1"),("jc","left")):
+                    core.set_property(caption,prop,core.property_node(prop,value))
+                run = core.ET.SubElement(caption,core.w("r"))
+                core.ET.SubElement(run,core.w("t")).text = f"Продолжение таблицы {number[1]}"
+                format_continuation(caption)
+                part = core.ET.Element(core.w("tbl"))
+                for prop in ("tblPr","tblGrid"):
+                    node = table.find(core.w(prop))
+                    if node is not None:
+                        part.append(deepcopy(node))
+                if repeating:
+                    part.append(repeated_caption(caption, part))
+                for i in continuation_headers:
+                    header = deepcopy(rows[i])
+                    if repeating:
+                        repeat_header(header)
+                    for p in core.xp(header,".//w:p"):
+                        for attr in list(p.attrib):
+                            if attr.endswith(("}paraId","}textId")):
+                                del p.attrib[attr]
+                    part.append(header)
+                for row in rows[a:b]:
+                    part.append(row)
+                if repeating:
+                    page_break = core.new_para("CtrlAlt0", with_break=True)
+                    spacing = core.ET.Element(core.w("spacing"), {
+                        core.w("before"):"0", core.w("after"):"0",
+                        core.w("line"):"20", core.w("lineRule"):"exact",
+                    })
+                    core.set_property(page_break,"spacing",spacing)
+                    current.addnext(page_break)
+                    page_break.addnext(part)
+                else:
+                    current.addnext(caption)
+                    caption.addnext(part)
+                current = part
+            labels.append((core.flat(core.plain(title)),number[1],-1 if repeating else len(cuts),anchor))
+        if labels:
+            core.write_package(archive, output, {core.MAIN: core.serialize(tree)})
+    return labels
+
+
+def verify_continuations(pdf_path, records):
+    with pdfplumber.open(pdf_path) as pdf:
+        raw_pages = [p.extract_text() or "" for p in pdf.pages]
+    pages = [norm(text) for text in raw_pages]
+    errors = []
+    for label, number, count, anchor in records:
+        pattern = r"таблица" + re.escape(number) + r"[–—‒−-]?" + re.escape(norm(label).strip("–-‒—")[:55])
+        start = next((i for i, page in enumerate(pages) if re.search(pattern,page)), None)
+        if start is None:
+            errors.append(f"Таблица {number}: заголовок после верстки не найден.")
+            continue
+        caption_pattern = r"^[ \t]*продолжение[ \t]+таблицы[ \t]+" + re.escape(number) + r"(?![.\d])"
+        printed = 0
+        for i in range(start+1,len(pages)):
+            caption = re.search(caption_pattern, raw_pages[i], re.IGNORECASE | re.MULTILINE)
+            if caption:
+                printed += 1
+                following = raw_pages[i][caption.end():].splitlines()[1:20]
+                if not any(len(tokens) > 1 and tokens == [str(k) for k in range(1,len(tokens)+1)]
+                           for tokens in map(str.split, following)):
+                    errors.append(f"Таблица {number}: на листе {i+1} отсутствует строка номеров граф.")
+            elif anchor and anchor in pages[i]:
+                errors.append(f"Таблица {number}: на листе {i+1} отсутствует подпись продолжения.")
+            else:
+                break
+        if (count < 0 and not printed) or (count >= 0 and printed != count):
+            errors.append(f"Таблица {number}: подписи продолжения не подтверждены на всех листах.")
+    return errors

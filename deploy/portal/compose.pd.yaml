@@ -1,0 +1,33 @@
+services:
+  pd:
+    image: ${PD_IMAGE:-kdfp-portal-pd:local}
+    build:
+      context: ../..
+      dockerfile: apps/pd/Dockerfile
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    environment:
+      PD_WORD_SPOOL: /word-spool
+    volumes:
+      - type: bind
+        source: ${PD_WORD_SPOOL_HOST:?Set PD_WORD_SPOOL_HOST to the Word worker spool}
+        target: /word-spool
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PD_FONTS_HOST:-./pd-fonts}
+        target: /usr/local/share/fonts/kdfp
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/pd/api/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
