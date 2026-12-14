@@ -1,0 +1,12 @@
+services:
+  pd:
+    extends:
+      file: compose.pd.yaml
+      service: pd
+    volumes:
+      - type: bind
+        source: C:/Windows/Fonts
+        target: /usr/local/share/fonts/kdfp
+        read_only: true
+        bind:
+          create_host_path: false

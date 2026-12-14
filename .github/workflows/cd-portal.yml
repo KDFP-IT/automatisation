@@ -71,6 +71,20 @@ jobs:
           sleep 15
           docker ps --format '{{.Names}} {{.Status}}' | grep '^portal-'
 
+      - name: Deploy configured PD service
+        if: ${{ vars.PORTAL_ENABLE_PD == '1' }}
+        run: |
+          set -euo pipefail
+          cd ~/automatisation/deploy/portal
+          docker tag kdfp-portal-pd:local kdfp-portal-pd:prev 2>/dev/null || true
+          compose=(docker compose -f compose.yaml -f compose.kac-linux.yaml -f compose.pd.yaml)
+          if ! "${compose[@]}" up -d --build --no-deps --wait --wait-timeout 75 pd; then
+            "${compose[@]}" ps -a pd
+            "${compose[@]}" logs --tail 30 pd
+            "${compose[@]}" exec -T pd python -c "import http.client; c = http.client.HTTPConnection('127.0.0.1', 8080, timeout=5); c.request('GET', '/pd/api/health'); print(c.getresponse().read().decode())" || true
+            exit 1
+          fi
+
       - name: Health gate
         run: |
           set -euo pipefail

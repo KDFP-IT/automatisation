@@ -65,3 +65,48 @@ docker build -t kdfp-portal-auth:local -f apps/auth/Dockerfile .
 ```
 
 Матрица доступов — `access/access.toml` (DN групп под реальный AD, см. `apps/auth/README.md`). Переменные — в `compose.yaml` (`AUTH_MODE`, `LDAP_URL`, `LDAP_BASE_DN`, `SESSION_SECRET`, …): секреты только из окружения/сейфа, не в git. Проверка AD с VPS: `python3 apps/auth/scripts/verify-ad.py --url ldap://192.168.30.200:389 --base-dn DC=kdfp,DC=ru --login <sAMAccountName> --group-dn '<DN>'.
+
+## Проверка оформления ПД
+
+Соберите и запустите обработчик вместе с конфигурацией основного портала:
+
+```sh
+export PD_WORD_SPOOL_HOST=/srv/portal/pd-word-spool
+export PD_FONTS_HOST=/srv/portal/pd-fonts
+docker compose -f compose.yaml -f compose.kac-linux.yaml -f compose.pd.yaml up -d --build --no-deps pd
+docker compose exec portal nginx -t
+docker compose exec portal nginx -s reload
+docker compose ps pd
+```
+
+Автоматическое развёртывание поднимает ПД, когда переменная репозитория
+`PORTAL_ENABLE_PD` равна `1`. Задайте `PD_WORD_SPOOL_HOST` и `PD_FONTS_HOST`
+в серверном `deploy/portal/.env` перед включением. CD ждёт готовности обработчика
+и выводит диагностику, если контейнер или подключение к Word недоступны.
+
+Команды запускаются из `deploy/portal`. Для Docker Desktop на Windows используйте
+`compose.pd-local.yaml` вместо `compose.pd.yaml` и задайте `PD_WORD_SPOOL_HOST`
+абсолютным путём к папке обмена. Локальная конфигурация подключает шрифты
+из `C:/Windows/Fonts`. На Linux положите файлы Times New Roman в
+`PD_FONTS_HOST`. Образ ПД содержит собственный LibreOffice и Python-зависимости.
+
+Для проверки итоговой вёрстки нужна Windows-машина с активированным Microsoft Word.
+Подключите одну папку обмена с обеих сторон. Создайте её до запуска Compose.
+Контейнер должен иметь права чтения и записи (UID/GID `10001`), а учётная запись
+Word — права создания, чтения и удаления файлов. Ограничьте доступ к папке
+этими учётными записями, поскольку через неё передаются документы.
+
+В Планировщике заданий Windows настройте один запуск при входе выделенной учётной
+записи, в режиме «Выполнять только для вошедшего пользователя». Отключите лимит
+длительности задачи и включите повторный запуск при сбое. Запустите Word вручную
+один раз под этой учётной записью для завершения настройки Office. Действие задачи:
+
+```powershell
+pwsh.exe -NoProfile -WindowStyle Hidden -File "C:\portal\apps\pd\word-worker.ps1" -Spool "\\portal\pd-word-spool"
+```
+
+Docker поднимает контейнер ПД автоматически после перезапуска. Готовность
+проверяется по `GET /pd/api/health`: HTTP 200 означает, что контейнер видит папку
+и получает отметки от обработчика Word. HTTP 503 возвращает причину. После нового
+развёртывания загрузите контрольный DOCX в портале, дождитесь результата и проверьте
+скачивание. При отсутствии Word проверка и выпуск DOCX недоступны.
