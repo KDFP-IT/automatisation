@@ -16,4 +16,4 @@ COPY apps/pd/assets/ ./assets/
 WORKDIR /pd/scripts
 USER 10001:10001
 EXPOSE 8080
-CMD ["waitress-serve", "--listen=0.0.0.0:8080", "--max-request-body-size=67108864", "--channel-timeout=480", "pd_server:app"]
+CMD ["waitress-serve", "--listen=0.0.0.0:8080", "--max-request-body-size=67108864", "--channel-timeout=1230", "pd_server:app"]

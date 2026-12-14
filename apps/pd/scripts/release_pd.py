@@ -8,6 +8,9 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import signal
+import time
 from pathlib import Path
 import shutil
 import subprocess
@@ -47,18 +50,44 @@ def libreoffice_source(source, folder):
         return path
 
 
-def render(soffice, source, output, profile):
+def render(soffice, source, output, profile, check_cancel=None):
     output.mkdir(parents=True, exist_ok=True)
     profile.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=profile.parent) as temp:
         rendering_source = libreoffice_source(source,Path(temp))
-        proc = subprocess.run([soffice, '-env:UserInstallation='+profile.resolve().as_uri(),
-                               '--headless', '--nologo', '--nodefault', '--nofirststartwizard',
-                               '--convert-to', 'pdf:writer_pdf_Export', '--outdir', str(output.resolve()),
-                               str(rendering_source.resolve())], capture_output=True, timeout=180)
+        command = [soffice, '-env:UserInstallation='+profile.resolve().as_uri(),
+                   '--headless', '--nologo', '--nodefault', '--nofirststartwizard',
+                   '--convert-to', 'pdf:writer_pdf_Export', '--outdir', str(output.resolve()),
+                   str(rendering_source.resolve())]
+        if check_cancel is not None:
+            check_cancel()
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              start_new_session=os.name == "posix") as process:
+            try:
+                deadline = time.monotonic() + 300
+                while True:
+                    if check_cancel is not None:
+                        check_cancel()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, 300)
+                    try:
+                        _, stderr = process.communicate(timeout=min(0.5, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except BaseException:
+                if os.name == "posix":
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                elif process.poll() is None:
+                    process.kill()
+                process.communicate()
+                raise
+            returncode = process.returncode
     pdf = output / (source.stem+'.pdf')
-    if proc.returncode or not pdf.is_file() or pdf.stat().st_size == 0:
-        raise RuntimeError('LibreOffice не создал PDF: '+proc.stderr.decode('utf-8',errors='replace')[-1000:])
+    if returncode or not pdf.is_file() or pdf.stat().st_size == 0:
+        raise RuntimeError('LibreOffice не создал PDF: '+stderr.decode('utf-8',errors='replace')[-1000:])
     return pdf
 
 
@@ -66,11 +95,15 @@ def norm(text):
     return ''.join(text.split()).casefold()
 
 
-def pdf_checks(pdf_path, candidate):
+def pdf_checks(pdf_path, candidate, check_cancel=None):
     import pdfplumber
     errors = []
     with pdfplumber.open(pdf_path) as pdf:
-        texts = [norm(p.extract_text() or '') for p in pdf.pages]
+        texts = []
+        for page in pdf.pages:
+            if check_cancel is not None:
+                check_cancel()
+            texts.append(norm(page.extract_text() or ''))
         # Match complete company block endpoints, excluding incidental TOC entries.
         starts = [i for i,t in enumerate(texts) if norm('Настоящий проект разработан') in t]
         ends = [i for i,t in enumerate(texts) if norm('E-mail: mail@kdfp.ru') in t]
@@ -93,6 +126,8 @@ def pdf_checks(pdf_path, candidate):
                 if core.xp(p,'.//w:drawing|.//w:pict') or before is None or not core.xp(before,'.//w:drawing|.//w:pict'):
                     errors.append('Подпись не находится после рисунка: '+core.plain(p)[:80])
         for i,page in enumerate(pdf.pages):
+            if check_cancel is not None:
+                check_cancel()
             if any(c['x0'] < -1 or c['x1'] > page.width+1 or c['top'] < -1 or c['bottom'] > page.height+1 for c in page.chars):
                 errors.append(f'Текст выходит за границы листа {i+1}')
         return {'pages':len(pdf.pages),'errors':errors,

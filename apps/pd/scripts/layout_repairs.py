@@ -10,28 +10,6 @@ def norm(text):
     return "".join(text.casefold().split())
 
 
-def correct_repeated_data_row(table):
-    rows = table.findall(core.w("tr"))
-    headers = sorted(core.first_header_rows(rows))
-    if len(headers) < 2 or headers[-1] + 1 >= len(rows):
-        return False
-    last_header = rows[headers[-1]]
-    first_data = rows[headers[-1] + 1]
-    if is_number_row(last_header, len(core.xp(table, "./w:tblGrid/w:gridCol"))):
-        return False
-    for row, expected in ((last_header, "1"), (first_data, "2")):
-        cells = row.findall(core.w("tc"))
-        if len(cells) < 2 or core.flat(core.plain(cells[0])) != expected:
-            return False
-        if not any(re.search(r"[А-Яа-яЁёA-Za-z]{4,}", core.plain(cell)) for cell in cells[1:]):
-            return False
-    flag = core.one(last_header, "./w:trPr/w:tblHeader")
-    if flag is None:
-        return False
-    flag.getparent().remove(flag)
-    return True
-
-
 def titles_and_refs(source, output, sizes=(16, 16)):
     with ZipFile(source) as archive:
         tree = core.read(archive, core.MAIN)
@@ -56,10 +34,6 @@ def titles_and_refs(source, output, sizes=(16, 16)):
                     previous = core.neighbor(p,-1)
                     if not core.page_break(previous):
                         core.set_property(p,"pageBreakBefore",core.property_node("pageBreakBefore","1"))
-        for caption in core.xp(tree, "./w:body/w:p[w:pPr/w:pStyle[@w:val='CtrlAltT']]"):
-            table = core.next_table(caption)
-            if table is not None:
-                correct_repeated_data_row(table)
         reused = trim_existing_continuations(tree)
         core.write_package(archive, output, {core.MAIN: core.serialize(tree)})
     return names, reused
@@ -219,10 +193,9 @@ def create_plain_references(tree, captions):
                     core.ET.SubElement(caption,core.w("bookmarkEnd"),{core.w("id"):str(serial)})
                     anchors[caption] = anchor
                 anchor = anchors[caption]
-                field = (core.ET.Element(core.w("hyperlink"),{core.w("anchor"):anchor})
-                         if literal else core.ET.Element(core.w("fldSimple"),{
-                             core.w("instr"):f" REF {anchor} \\h \\r \\t ",
-                         }))
+                # Word and LibreOffice expand numbered REF fields differently.
+                # The verified numeric label remains clickable through the bookmark.
+                field = core.ET.Element(core.w("hyperlink"), {core.w("anchor"): anchor})
                 first_run = involved[0][2].getparent()
                 first_run.addnext(field)
                 for start,end,node in involved:
@@ -261,7 +234,7 @@ def repair_references(source, pdf_path, output):
 
         def link(paragraph, instruction, runs):
             ref = re.search(r"\bREF\s+(\w+)", instruction)
-            if not ref or ref[1].startswith("_KdfpRef") or "\\t" not in instruction:
+            if not ref or "\\t" not in instruction:
                 return None
             if len(runs) != 1 or len(core.xp(runs[0],"./w:t")) != 1:
                 return None
@@ -440,9 +413,8 @@ def verify(pdf_path, names, sizes=(16,16)):
 
 def is_number_row(row, count):
     cells = row.findall(core.w("tc"))
-    return len(cells) == count and [core.flat(core.plain(c)) for c in cells] == [
-        str(i) for i in range(1, count+1)
-    ]
+    span = sum(int(core.one(cell, "./w:tcPr/w:gridSpan/@w:val", "1")) for cell in cells)
+    return span == count and bool(core.column_number_values(row))
 
 
 def trim_existing_continuations(tree):
@@ -558,7 +530,22 @@ def repeated_caption(caption, table):
     return row
 
 
-def split_continuations(source, pdf_path, output, prepare=False):
+def has_authored_continuation(table, number):
+    following = core.neighbor(table, 1)
+    while following is not None and following.tag == core.w("p") and not core.flat(core.plain(following)):
+        if core.xp(following, "./w:pPr/w:sectPr|.//w:drawing|.//w:pict|.//w:object"):
+            return False
+        following = core.neighbor(following, 1)
+    if following is None:
+        return False
+    if following.tag == core.w("tbl"):
+        following = core.one(following, "./w:tr[1]/w:tc[1]/w:p[1]")
+    return following is not None and bool(re.fullmatch(
+        r"продолжение\s+таблицы\s+" + re.escape(number),
+        core.flat(core.plain(following)), re.I))
+
+
+def split_continuations(source, pdf_path, output, prepare=False, only_labels=None):
     with pdfplumber.open(pdf_path) as pdf:
         pages = [(norm(page.extract_text() or ""), page.extract_words(),
                   norm(page.crop((max(0, page.width * 0.045),65,135,page.height-75)).extract_text() or ""))
@@ -569,6 +556,8 @@ def split_continuations(source, pdf_path, output, prepare=False):
         tree = core.read(archive, core.MAIN)
         for title in core.xp(tree, "./w:body/w:p"):
             if core.style(title) != "CtrlAltT":
+                continue
+            if only_labels is not None and core.flat(core.plain(title)) not in only_labels:
                 continue
             table = core.next_table(title)
             if table is None:
@@ -595,28 +584,42 @@ def split_continuations(source, pdf_path, output, prepare=False):
                         for word in re.findall(r"[А-Яа-яЁё]{9,}",core.plain(p))]
             anchor = next((p for p in phrases if len(p)>=9 and p in pages[start][0]
                            and start+1<len(pages) and p in pages[start+1][0]), "")
-            if not anchor:
-                continue
             number = re.search(pattern, pages[start][0])
             if not number:
+                continue
+            if has_authored_continuation(table, number[1]):
                 continue
             ids = {core.flat(core.plain(row.find(core.w("tc")))):i
                    for i,row in enumerate(rows) if i not in headers and row.find(core.w("tc")) is not None}
             data_starts = {index for token, index in ids.items() if token.isdigit()}
+            row_labels = {}
+            for index, row in enumerate(rows):
+                cell = row.find(core.w("tc"))
+                if index in headers or cell is None:
+                    continue
+                label = norm(core.plain(cell))[:20]
+                if len(label) >= 14:
+                    row_labels.setdefault(label, []).append(index)
             cuts = []
             first_row_on_next_page = False
             for text, words, left_text in pages[start+1:]:
-                if anchor not in text:
+                repeated = bool(anchor and anchor in text)
+                visible = [indices[0] for label, indices in row_labels.items()
+                           if len(indices) == 1 and label in text and label not in pages[start][0]
+                           and indices[0] > (cuts[-1] if cuts else len(headers)-1)]
+                if not repeated and (data_starts or len(visible) < 2):
                     break
                 tokens = [w["text"] for w in words if 60 < w["x0"] < 77 and 65 < w["top"] < 740
                           and w["text"].isdigit() and w["text"] in ids]
-                if tokens and data_starts:
+                if len(visible) >= 2 and not data_starts:
+                    cut = min(visible)
+                    anchor = ""
+                elif tokens and data_starts:
                     cut = ids[tokens[0]]
                 elif not data_starts:
                     hits = [index for value, index in ids.items()
                             if len(norm(value)) >= 12 and norm(value)[:16] in left_text]
                     if not hits:
-                        cuts = []
                         break
                     cut = min(hits)
                 else:
@@ -663,7 +666,11 @@ def split_continuations(source, pdf_path, output, prepare=False):
             if prepare:
                 if not add_number_row(table, headers, sample_number_row):
                     continue
-                if first_row_on_next_page or (cuts[0] == len(headers)+1 and not core.xp(table, ".//w:vMerge")):
+                if not anchor:
+                    for index in headers:
+                        repeat_header(rows[index])
+                data_merges = any(core.xp(row, ".//w:vMerge") for row in rows[len(headers):])
+                if first_row_on_next_page or (cuts[0] == len(headers)+1 and not data_merges):
                     core.set_property(title, "pageBreakBefore", core.property_node("pageBreakBefore", "1"))
                     core.set_property(title, "keepNext", core.property_node("keepNext", "1"))
                     for row in rows[len(headers):]:
@@ -729,7 +736,18 @@ def split_continuations(source, pdf_path, output, prepare=False):
     return labels
 
 
-def verify_continuations(pdf_path, records):
+def verify_continuations(pdf_path, records, source=None):
+    existing = {}
+    if source is not None:
+        with ZipFile(source) as archive:
+            document = core.read(archive, core.MAIN)
+        for paragraph in core.xp(document, "./w:body/w:p|./w:body/w:tbl/w:tr[1]/w:tc/w:p"):
+            match = re.fullmatch(r"продолжение\s+таблицы\s+(\d+(?:\.\d+)*)",
+                                 core.flat(core.plain(paragraph)), re.I)
+            if match:
+                total, repeating = existing.get(match[1], (0, False))
+                inside_table = paragraph.getparent().tag == core.w("tc")
+                existing[match[1]] = (total + 1, repeating or inside_table)
     with pdfplumber.open(pdf_path) as pdf:
         raw_pages = [p.extract_text() or "" for p in pdf.pages]
     pages = [norm(text) for text in raw_pages]
@@ -754,6 +772,10 @@ def verify_continuations(pdf_path, records):
                 errors.append(f"Таблица {number}: на листе {i+1} отсутствует подпись продолжения.")
             else:
                 break
-        if (count < 0 and not printed) or (count >= 0 and printed != count):
-            errors.append(f"Таблица {number}: подписи продолжения не подтверждены на всех листах.")
+        documented, repeats = existing.get(number, (0, False))
+        expected = max(1 if count < 0 else count, documented)
+        if printed < expected or (count >= 0 and not repeats and printed > expected):
+            qualifier = "не менее " if count < 0 or repeats else ""
+            errors.append(f"Таблица {number}: подписи продолжения после листа {start+1}. "
+                          f"Ожидалось {qualifier}{expected}, найдено {printed}.")
     return errors

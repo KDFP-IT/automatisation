@@ -2,9 +2,10 @@ import time
 from uuid import uuid4
 import tempfile
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from zipfile import ZipFile
 
+import pypdfium2 as pdfium
 from flask import Flask, request, send_file
 import check_pd as core
 import release_pd as gate
@@ -16,7 +17,42 @@ from release_pd import pdf_checks, render
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
-processing = Lock()
+active_lock = Lock()
+active_check = None
+
+
+class CheckCancelled(Exception):
+    pass
+
+
+@app.get("/pd/api/check/status")
+def check_status():
+    owner = request.headers.get("X-Auth-User")
+    if not owner:
+        return {"error": "Войдите в портал."}, 401
+    with active_lock:
+        if active_check is None:
+            return {"active": False}
+        own = active_check["owner"] == owner
+        return {"active": True, "own": own, "id": active_check["id"] if own else None,
+                "file": active_check["file"] if own else None,
+                "stage": active_check["stage"], "step": active_check["step"],
+                "stopping": active_check["cancel"].is_set(),
+                "elapsed": int(time.monotonic() - active_check["started"])}
+
+
+@app.post("/pd/api/check/<uuid:check_id>/cancel")
+def cancel_check(check_id):
+    owner = request.headers.get("X-Auth-User")
+    if not owner:
+        return {"error": "Войдите в портал."}, 401
+    with active_lock:
+        if active_check is None or active_check["id"] != str(check_id) or active_check["owner"] != owner:
+            return {"error": "Активная проверка не найдена."}, 404
+        if active_check["stage"] == "Результат подготовлен":
+            return {"error": "Проверка уже завершилась."}, 409
+        active_check["cancel"].set()
+    return {"stopping": True}, 202
 
 
 jobs = {}
@@ -92,7 +128,7 @@ def compact_separator_spacing(candidate, output):
         for paragraph in blanks:
             spacing = core.ET.Element(core.w("spacing"), {
                 core.w("before"): "0", core.w("after"): "0",
-                core.w("line"): "240", core.w("lineRule"): "exact",
+                core.w("line"): "100", core.w("lineRule"): "exact",
             })
             core.set_property(paragraph, "spacing", spacing)
         core.write_package(source, output, {core.MAIN: core.serialize(tree)})
@@ -110,13 +146,30 @@ def health():
 
 @app.post("/pd/api/check")
 def check():
-    if not request.headers.get("X-Auth-User"):
+    global active_check
+    owner = request.headers.get("X-Auth-User")
+    if not owner:
         return {"error": "Войдите в портал."}, 401
     upload = request.files.get("document")
     if upload is None or not (upload.filename or "").lower().endswith(".docx"):
         return {"error": "Выберите файл DOCX."}, 400
-    if not processing.acquire(blocking=False):
-        return {"error": "Уже выполняется проверка документа. Повторите после её завершения."}, 429
+    with active_lock:
+        if active_check is not None:
+            return {"error": "Уже выполняется проверка документа. Состояние показано рядом с кнопкой."}, 429
+        current = {"id": str(uuid4()), "owner": owner, "file": upload.filename,
+                   "started": time.monotonic(), "stage": "Чтение документа", "step": "template", "cancel": Event()}
+        active_check = current
+
+    def check_cancel():
+        if current["cancel"].is_set():
+            raise CheckCancelled
+
+    def checkpoint(step, stage):
+        with active_lock:
+            check_cancel()
+            current["stage"] = stage
+            current["step"] = step
+
     directory = None
     retained = False
     try:
@@ -125,6 +178,7 @@ def check():
         work = Path(directory.name)
         input_path = work / "input.docx"
         upload.save(input_path)
+        checkpoint("template", "Применение шаблона")
         findings, candidate = core.checks(input_path, work, "fix", "before-expertise")
         toc_candidate = work / "toc.docx"
         removed = toc_repair.drop_service_rows(candidate, toc_candidate)
@@ -147,26 +201,38 @@ def check():
         sizes = [16, 16]
         candidate = work / "formatted.docx"
         names, trimmed_headers = layout_repairs.titles_and_refs(before_title, candidate, sizes)
-        word_proof = render_word(candidate, work / "word-title")
+        checkpoint("titles", "Проверка титульных листов в Word")
+        word_proof = render_word(candidate, work / "word-title", current["cancel"].is_set, check_cancel)
         for index, name in enumerate(names):
             if layout_repairs.title_overflows(word_proof, candidate, index, name, sizes[index]):
                 sizes[index] = 14
                 candidate = work / f"title-{index+1}-14.docx"
                 names, trimmed_headers = layout_repairs.titles_and_refs(before_title, candidate, sizes)
-                word_proof = render_word(candidate, work / "word-title")
-        pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile")
+                word_proof = render_word(candidate, work / "word-title", current["cancel"].is_set, check_cancel)
+        checkpoint("titles", "Подготовка страниц в LibreOffice")
+        pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile", check_cancel=check_cancel)
         for index, size in enumerate(sizes):
             if index < len(names) and names[index]:
                 findings.append(core.Finding("Название объекта",
                                             ("Обложка", "Титульный лист")[index],
                                             "При 16 пт название или нижняя строка титула не помещается" if size == 14 else "Кегль исходника",
                                             f"Название объекта оформлено кеглем {size} пт.", "исправлено"))
-        result = pdf_checks(pdf, candidate)
-        if any("исполнителе" in error for error in result["errors"]):
+        result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
+        with pdfium.PdfDocument(word_proof) as proof:
+            endpoints = [set(), set()]
+            for i, page in enumerate(proof):
+                text = layout_repairs.norm(page.get_textpage().get_text_range())
+                for pages, marker in zip(endpoints, ("настоящийпроектразработан", "e-mail:mail@kdfp.ru")):
+                    if marker in text:
+                        pages.add(i)
+                if all(endpoints):
+                    break
+            word_executor_split = endpoints[0] != endpoints[1]
+        if word_executor_split or any("исполнителе" in error for error in result["errors"]):
             retry = work / "compact.docx"
             if compact_separator_spacing(candidate, retry):
-                retry_pdf = render("/usr/bin/soffice", retry, work / "pdf", work / "profile")
-                checked = pdf_checks(retry_pdf, retry)
+                retry_pdf = render("/usr/bin/soffice", retry, work / "pdf", work / "profile", check_cancel=check_cancel)
+                checked = pdf_checks(retry_pdf, retry, check_cancel=check_cancel)
                 if not any("исполнителе" in error for error in checked["errors"]):
                     result, candidate, pdf = checked, retry, retry_pdf
                     findings.append(core.Finding(
@@ -175,21 +241,23 @@ def check():
                         "Уменьшены интервалы пустых строк. Весь блок помещается на одном листе.",
                         "исправлено",
                     ))
+        checkpoint("references", "Сверка номеров таблиц")
         aligned = work / "table-numbers.docx"
         aligned_count = layout_repairs.align_table_numbers(candidate, word_proof, pdf, aligned)
         if aligned_count:
             candidate = aligned
-            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile")
-            result = pdf_checks(pdf, candidate)
+            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile", check_cancel=check_cancel)
+            result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
             findings.append(core.Finding("Нумерация таблиц", "Подписи таблиц",
                                          "Word и LibreOffice по-разному пересчитывали список",
                                          f"Сохранены номера из Word для {aligned_count} подписей.", "исправлено"))
+        checkpoint("references", "Проверка перекрёстных ссылок")
         linked = work / "linked.docx"
         references, created, recovered, static = layout_repairs.repair_references(candidate, pdf, linked)
         if references or created:
             candidate = linked
-            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile")
-            result = pdf_checks(pdf, candidate)
+            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile", check_cancel=check_cancel)
+            result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
             findings.append(core.Finding("Перекрёстные ссылки", "Основной текст", f"Исправлено: {references}, добавлено: {created}",
                                         "Номера сверены по подписям. Ссылки ведут к соответствующим таблицам и рисункам.", "исправлено"))
         for name, number in recovered:
@@ -202,28 +270,45 @@ def check():
             findings.append(core.Finding("Продолжение таблицы", "Ранее оформленные таблицы",
                                         f"Повторных коротких шапок: {trimmed_headers}",
                                         "В продолжениях оставлены подпись и номера граф", "исправлено"))
+        checkpoint("tables", "Разбивка таблиц по страницам")
         planned = work / "numbered-headers.docx"
         prepared = layout_repairs.split_continuations(candidate, pdf, planned, prepare=True)
         if prepared:
             candidate = planned
-            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile")
-            result = pdf_checks(pdf, candidate)
+            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile", check_cancel=check_cancel)
+            result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
         split = work / "continuations.docx"
         continuations = layout_repairs.split_continuations(candidate, pdf, split)
         if continuations:
             candidate = split
-            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile")
-            result = pdf_checks(pdf, candidate)
+            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile", check_cancel=check_cancel)
+            result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
             for label, number, count, anchor in continuations:
                 findings.append(core.Finding("Продолжение таблицы", label, "Разбивка на нескольких листах",
                                             ("Подпись и номера граф повторяются при переходе. Полная шапка повторяется при наличии более четырёх строк." if count < 0
                                              else f"Добавлены подписи и номера граф: {count}. Полная шапка повторяется при наличии более четырёх строк."), "исправлено"))
+        checkpoint("tables", "Проверка продолжений в Word")
+        pending = {label for label, _, _, _ in prepared} - {label for label, _, _, _ in continuations}
+        if pending:
+            word_tables = render_word(candidate, work / "word-tables", current["cancel"].is_set, check_cancel)
+            word_split = work / "word-continuations.docx"
+            extra_continuations = layout_repairs.split_continuations(candidate, word_tables, word_split,
+                                                                     only_labels=pending)
+            if extra_continuations:
+                candidate = word_split
+                continuations.extend(extra_continuations)
+                pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile", check_cancel=check_cancel)
+                result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
+                for label, number, _, _ in extra_continuations:
+                    findings.append(core.Finding("Продолжение таблицы", label, f"Таблица {number}",
+                                                "Добавлены подпись и номера граф по вёрстке Word.", "исправлено"))
+        checkpoint("contents", "Сверка страниц оглавления")
         numbered = work / "numbered.docx"
         changed, unmatched = toc_repair.page_numbers(candidate, pdf, numbered)
         if changed:
             candidate = numbered
-            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile")
-            result = pdf_checks(pdf, candidate)
+            pdf = render("/usr/bin/soffice", candidate, work / "pdf", work / "profile", check_cancel=check_cancel)
+            result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
             still_changed, unmatched = toc_repair.page_numbers(candidate, pdf)
             if still_changed:
                 result["errors"].append("После обновления оглавления изменилась вёрстка.")
@@ -232,28 +317,31 @@ def check():
         if unmatched:
             findings.append(core.Finding("Номера страниц", "Оглавление", f"Не удалось подтвердить записей: {len(unmatched)}",
                                         "; ".join(unmatched[:4]), "не проверено"))
-        word_final = render_word(candidate, work / "word-final")
-        word_result = pdf_checks(word_final, candidate)
+        checkpoint("release", "Итоговый рендер в Word")
+        word_final = render_word(candidate, work / "word-final", current["cancel"].is_set, check_cancel)
+        checkpoint("release", "Проверка итогового документа")
+        word_result = pdf_checks(word_final, candidate, check_cancel=check_cancel)
         result["errors"].extend("Word: " + error for error in word_result["errors"])
         result["errors"].extend("Word: " + error for error in layout_repairs.verify(word_final, names, sizes))
-        result["errors"].extend("Word: " + error for error in layout_repairs.verify_continuations(word_final, continuations))
+        result["errors"].extend("Word: " + error for error in layout_repairs.verify_continuations(word_final, continuations, candidate))
         result["errors"].extend(layout_repairs.verify(pdf, names, sizes))
-        continuation_errors = layout_repairs.verify_continuations(pdf, continuations)
+        continuation_errors = layout_repairs.verify_continuations(pdf, continuations, candidate)
         result["errors"].extend(continuation_errors)
         completed = {number for _, number, _, _ in continuations}
         for label, number, _, anchor in prepared:
             if number not in completed:
                 result["errors"].extend(layout_repairs.verify_continuations(
-                    word_final, [(label, number, 0, anchor)]))
+                    word_final, [(label, number, 0, anchor)], candidate))
         if not continuation_errors:
             repaired = {label for label, _, _, _ in continuations}
             findings = [f for f in findings if f.rule != "Продолжение таблицы"
                         or f.status == "исправлено" or f.where not in repaired]
-        if not result["errors"]:
-            findings = [f for f in findings if f.rule not in
-                        {"Размещение титульных страниц", "Пагинация и внешний вид"}]
+        findings = [f for f in findings if f.rule != "Пагинация и внешний вид"]
+        if not any("титульн" in error.casefold() or "название объекта" in error.casefold() for error in result["errors"]):
+            findings = [f for f in findings if f.rule != "Размещение титульных страниц"]
             findings.append(core.Finding("Обложка и титул", "Листы 1 и 2", "Проверка по PDF",
                                         "Город и год на соответствующих страницах.", "соответствует"))
+        checkpoint("release", "Подготовка результата")
         with ZipFile(candidate) as final_docx:
             still_broken = core.broken_link_names(core.read(final_docx,core.MAIN))
         findings = [f for f in findings if f.rule != "Ссылка" or f.where in still_broken]
@@ -272,7 +360,10 @@ def check():
                         ("ошибка", "можно исправить")]
             ready = not (blocking or result["errors"])
             job_id = uuid4()
-            with jobs_lock:
+            with active_lock, jobs_lock:
+                if current["cancel"].is_set():
+                    raise CheckCancelled
+                current["stage"] = "Результат подготовлен"
                 if len(jobs) >= 8:
                     jobs.pop(next(iter(jobs)))["directory"].cleanup()
                 jobs[job_id.hex] = {
@@ -292,6 +383,8 @@ def check():
             "findings": [core.asdict(f) for f in findings],
             "errors": result["errors"],
         }
+    except CheckCancelled:
+        return {"cancelled": True}
     except WordUnavailable as error:
         app.logger.warning("Word validation unavailable: %s", error)
         return {"error": str(error)}, 503
@@ -301,9 +394,12 @@ def check():
         app.logger.exception("PD preparation failed")
         return {"error": "Не удалось обработать DOCX. Проверьте формат файла."}, 422
     finally:
-        if directory is not None and not retained:
-            directory.cleanup()
-        processing.release()
+        try:
+            if directory is not None and not retained:
+                directory.cleanup()
+        finally:
+            with active_lock:
+                active_check = None
 
 
 if __name__ == "__main__":

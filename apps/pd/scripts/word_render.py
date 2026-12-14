@@ -5,7 +5,7 @@ import time
 from uuid import uuid4
 
 
-WORD_TIMEOUT_SECONDS = 100
+WORD_TIMEOUT_SECONDS = 240
 HEARTBEAT_MAX_AGE_SECONDS = 120
 
 
@@ -26,7 +26,7 @@ def check_word_worker():
     return spool
 
 
-def render_word(source, output):
+def render_word(source, output, is_cancelled=None, check_cancel=None):
     work = check_word_worker() / uuid4().hex
     try:
         work.mkdir()
@@ -38,8 +38,19 @@ def render_word(source, output):
     try:
         until = time.monotonic() + WORD_TIMEOUT_SECONDS
         while time.monotonic() < until:
+            if is_cancelled is not None and is_cancelled():
+                # Word atomically renames ready to running when claiming a job.
+                # If we remove ready first, it is safe to cancel immediately.
+                try:
+                    (work / "ready").unlink()
+                except FileNotFoundError:
+                    pass
+                else:
+                    check_cancel()
             done = work / "done"
             if done.exists():
+                if check_cancel is not None:
+                    check_cancel()
                 if done.read_text(encoding="utf-8").strip() == "ok" and (work / "render.pdf").is_file():
                     output.mkdir(parents=True, exist_ok=True)
                     target = output / (source.stem + ".pdf")

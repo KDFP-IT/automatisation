@@ -113,6 +113,7 @@ def mapping(old, new, table_style):
     by_role = {(val(e, "type"), normalized_style(name(e))): key for key, e in new.items()}
     aliases = {
         "макрированный список": "маркированный", "маркированный список": "маркированный",
+        "список маркированный": "маркированный", "список нумерованный": "нумерованный",
         "нумерованный список": "нумерованный", "приложения буквы": "приложения",
         "приложения цифры": "приложения", "кпк таблица шапка": "таблица шапка",
         "кпк таблица текст": "таблица текст",
@@ -122,8 +123,11 @@ def mapping(old, new, table_style):
         kind, label = val(s, "type"), name(s).casefold()
         normalized = normalized_style(label)
         mapped = by_name.get((kind, label)) or by_role.get((kind, aliases.get(normalized, normalized)))
-        if not mapped and kind == "table" and label == "!кдфп_таблица":
-            mapped = table_style or by_name.get(("table", "table grid"))
+        if not mapped and kind == "table":
+            if label == "table normal":
+                mapped = by_name.get(("table", "normal table"))
+            elif label == "!кдфп_таблица" or re.fullmatch(r"(?:сетка таблицы|текст в таблице)\s*\d*", label):
+                mapped = table_style or by_name.get(("table", "table grid"))
         if mapped:
             result[key] = mapped
     return result
@@ -243,6 +247,9 @@ def inferred_paragraph_role(paragraph, old, numbering):
     if level is not None and val(level) != "9":
         return None
 
+    row = one(paragraph, "ancestor::w:tr[1]")
+    if row is not None:
+        return TABLE_HEADER if xp(row, "./w:trPr/w:tblHeader[not(@w:val='0' or @w:val='false' or @w:val='off')]") else TABLE_BODY
     text = flat(plain(paragraph))
     num = one(paragraph, "./w:pPr/w:numPr")
     if num is None:
@@ -273,9 +280,6 @@ def inferred_paragraph_role(paragraph, old, numbering):
         node.tag.endswith(("}oMath", "}oMathPara")) for node in paragraph.iter()
     ):
         return None
-    row = one(paragraph, "ancestor::w:tr[1]")
-    if row is not None:
-        return TABLE_HEADER if xp(row, "./w:trPr/w:tblHeader[not(@w:val='0' or @w:val='false' or @w:val='off')]") else TABLE_BODY
     if paragraph.getparent().tag != w("body"):
         return None
     label = normalized_style(name(old[sid])) if sid in old else ""
@@ -299,6 +303,38 @@ def paragraph_context(paragraph):
     return f"Абзац без текста №{len(xp(paragraph, 'preceding::w:p')) + 1}"
 
 
+def live_numbering(numbering, trees, old_styles):
+    if numbering is None:
+        return None
+    ids = {val(e) for tree in trees for e in xp(tree, ".//w:numId")}
+    for tree in trees:
+        for paragraph in xp(tree, ".//w:p[w:pPr/w:pStyle and not(w:pPr/w:numPr)]"):
+            inherited = inherit(old_styles, style(paragraph), "./w:pPr/w:numPr/w:numId")
+            if inherited is not None:
+                ids.add(val(inherited))
+    nums = {val(e, "numId"): e for e in numbering.findall(w("num"))}
+    abstracts = {val(e, "abstractNumId"): e for e in numbering.findall(w("abstractNum"))}
+    kept = set()
+    while ids - kept:
+        pending = ids - kept
+        kept.update(pending)
+        for key in pending:
+            num = nums.get(key)
+            if num is None:
+                continue
+            abstract = abstracts.get(one(num, "./w:abstractNumId/@w:val"))
+            linked = one(abstract, "./w:numStyleLink/@w:val") if abstract is not None else None
+            if linked:
+                ids.add(val(inherit(old_styles, linked, "./w:pPr/w:numPr/w:numId")))
+    abstract_ids = {one(num, "./w:abstractNumId/@w:val") for key, num in nums.items() if key in kept}
+    filtered = deepcopy(numbering)
+    for element in list(filtered):
+        if (element.tag == w("num") and val(element, "numId") not in kept
+                or element.tag == w("abstractNum") and val(element, "abstractNumId") not in abstract_ids):
+            filtered.remove(element)
+    return filtered
+
+
 def catalog(check, parts, ref_parts, template_table_style):
     old = styles(parts[STYLES])
     new = styles(ref_parts[STYLES])
@@ -309,11 +345,15 @@ def catalog(check, parts, ref_parts, template_table_style):
     old_nums = parts.get(NUMBERING)
     ref_nums = ref_parts[NUMBERING]
     trees = [tree for part, tree in parts.items() if part not in (STYLES, NUMBERING)]
+    if old_nums is not None and any(val(node) not in remap for node in xp(old_nums, REFS)):
+        old_nums = live_numbering(old_nums, trees, old)
     paragraph_roles = {}
     unresolved = []
     for part, tree in parts.items():
         if part == STYLES:
             continue
+        if part == NUMBERING:
+            tree = old_nums
         for node in xp(tree, REFS):
             sid = val(node)
             if sid in remap:
@@ -1688,15 +1728,41 @@ def continuation_roles(check, tree):
                     "Стиль «ОСНОВНОЙ» и пробел перед номером таблицы",fix)
 
 
+def column_number_values(row):
+    values = [flat(plain(cell)) for cell in row.findall(w("tc"))]
+    numbers = [value for value in values if value]
+    if len(numbers) > 1 and numbers == [str(i) for i in range(1, len(numbers)+1)]:
+        return numbers
+    return []
+
+
 def first_header_rows(rows):
     if not rows:
         return set()
     indices = {0}
     for i, row in enumerate(rows[1:], 1):
-        numbered = [flat(plain(cell)) for cell in row.findall(w("tc"))]
-        column_numbers = len(numbered) > 1 and numbered == [str(j + 1) for j in range(len(numbered))]
+        cells = row.findall(w("tc"))
+        values = [flat(plain(cell)) for cell in cells]
+        numbered = bool(column_number_values(row))
         featured = element_on(one(row, "./w:trPr/w:tblHeader", None))
-        if not featured and not column_numbers:
+        units = [flat(plain(para)) for cell in cells for para in cell.findall(w("p"))]
+        units = [text for text in units if text and text not in {"-", "–", "—"}]
+        unit = (r"(?:шт|ед|л|м[²³23]?|км|к[вВ]т|чел|час|ч|сут|га|кг|т|маш[.-]?час)\.?"
+                r"(?:\s*/\s*(?:\d+\s*)?(?:ч|час|км|сут|пер\.ст[рp]-?ва)\.?)?")
+        unit_row = len(units) >= 2 and all(re.fullmatch(rf"{unit}(?:\s*{unit})*", text, re.I) for text in units)
+        merged_header = all(not text for text in values) and any(
+            xp(cell, "./w:tcPr/w:vMerge[not(@w:val='restart')]") for cell in cells)
+        next_cells = rows[i+1].findall(w("tc")) if i+1 < len(rows) else []
+        if (featured and not numbered and values[:1] == ["1"] and next_cells
+                and flat(plain(next_cells[0])) == "2"
+                and any(re.search(r"[А-Яа-яЁёA-Za-z]{4,}", text) for text in values[1:])
+                and any(re.search(r"[А-Яа-яЁёA-Za-z]{4,}", plain(cell)) for cell in next_cells[1:])):
+            break
+        # Complex merged headers may lack repeat flags but end at an existing column-number row.
+        next_number_row = any(column_number_values(candidate) for candidate in rows[i+1:5])
+        merged_group = i < 4 and next_number_row and any(
+            xp(candidate, "./w:tc/w:tcPr/w:vMerge|./w:tc/w:tcPr/w:gridSpan") for candidate in rows[:i+1])
+        if not (featured or numbered or unit_row or merged_header or merged_group):
             break
         indices.add(i)
     return indices
@@ -1711,7 +1777,8 @@ def table_font_edits(para, family, size):
         if direct_font is not None:
             values = [value for key, value in direct_font.attrib.items()
                       if ET.QName(key).localname != "hint"]
-            font_override = any(v != family for v in values)
+            font_override = any(v != family for v in values) or any(
+                ET.QName(key).localname.lower().endswith("theme") for key in direct_font.attrib)
             # Symbol-only legacy runs may use a specific glyph map.
             glyph_map = any(v.casefold() in {"symbol", "wingdings", "webdings", "cambria math"} for v in values)
             literal_symbol = run.tag == w("r") and plain(run) and not any(ch.isalnum() for ch in plain(run))
@@ -1804,43 +1871,52 @@ def data_table_format(check, parts, reference):
             preceding = neighbor(preceding, -1)
         caption = preceding is not None and style(preceding) == "CtrlAltT"
         has_roles = any(style(p) in (TABLE_HEADER, TABLE_BODY) for p in xp(table, "./w:tr/w:tc/w:p"))
-        if not caption and not has_roles:
+        section = title(preceding) if preceding is not None else ""
+        appendix_table = (preceding is not None and style(preceding) == "CtrlAltP"
+                          and rows and len(rows[0].findall(w("tc"))) >= 2
+                          and re.search(r"\b(?:наименование|содержание|примечание)\b",
+                                        " ".join(plain(cell) for cell in rows[0].findall(w("tc"))), re.I))
+        if not (caption or has_roles or appendix_table):
             continue
         if not rows or (len(rows) == 1 and xp(table, ".//w:oMath|.//w:pPr/w:pStyle[@w:val='CtrlAltF']")):
             continue
-        section = title(preceding) if preceding is not None else ""
         fixed_headers = {"СПИСОК ИСПОЛНИТЕЛЕЙ":1,"ПЕРЕЧЕНЬ ГРАФИЧЕСКОЙ ЧАСТИ":2}.get(section)
         head_rows = set(range(min(fixed_headers,len(rows)))) if fixed_headers else first_header_rows(rows)
-        if fixed_headers:
-            for i,row in enumerate(rows):
-                flag = one(row,"./w:trPr/w:tblHeader")
-                if i not in head_rows and element_on(flag):
-                    check.issue("Повтор шапки таблицы", f"{section}, строка {i+1}",
-                                "Строка данных отмечена как шапка","Повторяются только строки шапки",
-                                lambda flag=flag: flag.getparent().remove(flag))
+        for i, row in enumerate(rows):
+            flag = one(row, "./w:trPr/w:tblHeader")
+            if i not in head_rows and element_on(flag):
+                check.issue("Повтор шапки таблицы", f"{section or f'Таблица {index}'}, строка {i+1}",
+                            "Строка данных отмечена как шапка", "Повторяются только строки шапки",
+                            lambda flag=flag: flag.getparent().remove(flag))
         location = f"Таблица {index} в документе"
         if preceding is not None and (caption or title(preceding) in ("СПИСОК ИСПОЛНИТЕЛЕЙ", *REGISTERS)):
             location += " — " + flat(plain(preceding))[:95]
         roles = []
         overrides = []
         shadings = []
-        missing = []
         standard_data = caption or is_continuation_title(preceding) or is_continuation_title(rows[0])
         if standard_data:
-            split_rows = [row for i,row in enumerate(rows) if i not in head_rows
-                          and row.find(w("tc")) is not None and not element_on(one(row,"./w:trPr/w:cantSplit"))]
+            split_rows = [row for row in rows
+                          if row.find(w("tc")) is not None and not element_on(one(row,"./w:trPr/w:cantSplit"))]
             if split_rows:
                 def keep_rows():
                     for row in split_rows:
                         keep_table_row(row)
-                check.issue("Разрыв строки таблицы",location,f"Разрешён у строк: {len(split_rows)}",
-                            "Строки данных переносятся целиком, объединения ячеек сохранены",keep_rows)
+                check.issue("Разрыв строки таблицы", location, f"Разрешён у строк: {len(split_rows)}",
+                            "Строки шапки и данных переносятся целиком", keep_rows)
+            if head_rows and len(rows) - len(head_rows) == 1:
+                linked = [p for i in sorted(head_rows) for p in xp(rows[i], "./w:tc/w:p")
+                          if not element_on(one(p, "./w:pPr/w:keepNext"))]
+                if linked:
+                    def keep_short_table():
+                        for p in linked:
+                            set_property(p, "keepNext", property_node("keepNext", "1"))
+                    check.issue("Связь шапки с данными", location, "Шапка может остаться отдельно",
+                                "Шапка переносится вместе с единственной строкой данных", keep_short_table)
         for i, row in enumerate(rows):
             if i == 0 and len(row.findall(w("tc"))) == 1 and is_continuation_title(row):
                 continue
             for cell in row.findall(w("tc")):
-                if standard_data and i not in head_rows and flat(plain(row)) and empty_data_cell(cell):
-                    missing.append(one(cell, "./w:p"))
                 if i in head_rows and expected_shading is not None:
                     props = cell.find(w("tcPr"))
                     shade = props.find(w("shd")) if props is not None else None
@@ -1850,22 +1926,16 @@ def data_table_format(check, parts, reference):
                     if not flat(plain(para)) and xp(para, ".//w:drawing|.//w:pict|.//w:object"):
                         continue
                     actual = style(para)
-                    target = TABLE_HEADER if i in head_rows or (fixed_headers is None and actual == TABLE_HEADER) else TABLE_BODY
-                    if actual not in ("", "a", "CtrlAlt0", TABLE_HEADER, TABLE_BODY):
+                    target = TABLE_HEADER if i in head_rows else TABLE_BODY
+                    if actual not in ("", "a", "CtrlAlt0", "CtrlAlt1", "CtrlAlt2", TABLE_HEADER, TABLE_BODY):
                         if flat(plain(para)):
                             check.issue("Стиль текста таблицы", location, name(current[actual]) if actual in current else actual,
                                         "Сверить назначение нестандартного абзаца")
                         continue
                     if actual != target:
                         roles.append((para,target))
+
                     overrides.extend(table_font_edits(para, family, size))
-        if missing:
-            def add_dashes():
-                for p in missing:
-                    run = ET.SubElement(p, w("r"))
-                    ET.SubElement(run, w("t")).text = "-"
-            check.issue("Пустые ячейки таблицы", location, f"Пустых ячеек данных: {len(missing)}",
-                        "Прочерки по образцу", add_dashes)
         if roles:
             def style_paragraphs():
                 for p, target in roles:
@@ -1899,8 +1969,18 @@ def template_executor_block(check, parts, ref):
                     "Нужны заголовки информации об исполнителе и справки")
         return
     old=current[1:]
-    if any(xp(p,'.//w:highlight|.//w:shd|.//w:instrText|.//w:fldChar|.//w:fldSimple|.//w:drawing|.//w:pict|.//w:sectPr|.//w:commentRangeStart|.//w:commentReference') for p in old):
-        check.issue("Эталонные сведения об исполнителе",INFO,"В блоке есть выделения, поля или дополнительные объекты",
+    marked_breaks = [run for p in old for run in xp(p,
+        ".//w:r[w:rPr/w:highlight and w:br[@w:type='page'] and not(w:t)]")]
+    break_paragraphs = {run.getparent() for run in marked_breaks}
+    if any(
+        any(mark.getparent().getparent() not in marked_breaks and (
+            mark.getparent().getparent().tag != w("pPr") or p not in break_paragraphs)
+            for mark in xp(p, ".//w:rPr/w:highlight"))
+        or xp(p, ".//w:shd|.//w:instrText|.//w:fldChar|.//w:fldSimple|.//w:drawing|.//w:pict"
+                 "|.//w:sectPr|.//w:commentRangeStart|.//w:commentReference")
+        for p in old
+    ):
+        check.issue("Эталонные сведения об исполнителе", INFO, "В блоке есть выделения, поля или дополнительные объекты",
                     "Перенести утверждённые сведения с сохранением пометок отдельно; автоматическая замена остановлена")
         return
     def clean(p):
@@ -1913,6 +1993,22 @@ def template_executor_block(check, parts, ref):
                     del el.attrib[key]
         return node
     expected=[clean(p) for p in sample[1:]]
+    if marked_breaks:
+        breaks = [node for p in expected for node in xp(p, ".//w:r[w:br[@w:type='page'] and not(w:t)]")]
+        if len(marked_breaks) != 1 or len(breaks) != 1:
+            check.issue("Эталонные сведения об исполнителе", INFO, "Выделенные разрывы расположены неоднозначно",
+                        "Сохранить разрывы при переносе сведений из шаблона")
+            return
+        original_paragraph = marked_breaks[0].getparent()
+        target_paragraph = breaks[0].getparent()
+        mark = one(original_paragraph, "./w:pPr/w:rPr/w:highlight")
+        if mark is not None:
+            props = one(target_paragraph, "./w:pPr/w:rPr")
+            props = deepcopy(props) if props is not None else ET.Element(w("rPr"))
+            replace_child(props, "highlight", mark, ("u", "lang"))
+            set_property(target_paragraph, "rPr", props)
+        target_paragraph.replace(breaks[0], clean(marked_breaks[0]))
+
     if [signature(clean(p)) for p in old] == [signature(p) for p in expected]:
         check.note("Эталонные сведения об исполнителе",INFO,"Текст и оформление блока сверены",
                    "Совпадают с утверждённым шаблоном","соответствует")
@@ -2168,27 +2264,118 @@ def table_caption_styles(check, parts):
                     lambda paragraph=paragraph: set_property(paragraph,"pStyle",property_node("pStyle","CtrlAltT")))
 
 
+def narrative_enumerations(check, body, bullet_num_id):
+    """Recognize unmarked prose lists introduced by an explicit list lead."""
+    lead = re.compile(r"\b(?:одно из .{1,35} решений|проверяет|перечислены ниже|включает следующие)\s*:$", re.I)
+    def leading_tabs(paragraph):
+        tabs = []
+        for element in xp(paragraph, "./w:r/*[not(self::w:rPr)]"):
+            if element.tag == w("lastRenderedPageBreak"):
+                continue
+            if element.tag == w("tab"):
+                tabs.append(element)
+            elif element.tag != w("t") or (element.text or "").strip():
+                break
+        return tabs
+
+    def enclosing_level(paragraphs, index):
+        # A numbered parent can be followed by the introductory sentence,
+        # or by an earlier fragment of the same introduced list.
+        intro = flat(plain(paragraphs[index]))
+        for prior in reversed(paragraphs[max(0,index-8):index]):
+            if prior.tag != w("p") or style(prior) in BODY_HEADS | {"Ctrl0"}:
+                break
+            value = flat(plain(prior))
+            if re.match(r"^\d+[.)]\s+\S", value):
+                return 1
+            if style(prior) in {"CtrlAlt1", "CtrlAlt2"} and value.endswith(":"):
+                return min(8, int(one(prior, "./w:pPr/w:numPr/w:ilvl/@w:val", "0")) + 1)
+            if value != intro and not leading_tabs(prior):
+                break
+        return 0
+
+    paragraphs = list(body)
+    for index, paragraph in enumerate(paragraphs):
+        if paragraph.tag != w("p") or not lead.search(flat(plain(paragraph))):
+            continue
+        items = []
+        for candidate in paragraphs[index+1:]:
+            if candidate.tag != w("p") or style(candidate) not in {"", "a", "CtrlAlt0"}:
+                break
+            if xp(candidate, "./w:pPr/w:numPr|./w:pPr/w:outlineLvl|./w:pPr/w:sectPr|.//w:br|.//w:drawing|.//w:object"):
+                break
+            value = flat(plain(candidate))
+            if not re.match(r"^[а-яё][\s\S]+[;.]$", value):
+                break
+            items.append(candidate)
+            if value.endswith("."):
+                break
+        if not 2 <= len(items) <= 12 or not flat(plain(items[-1])).endswith("."):
+            continue
+        parent_level = enclosing_level(paragraphs, index) if all(leading_tabs(p) for p in items) else 0
+        baseline = min(len(leading_tabs(p)) for p in items)
+        def apply_list():
+            for candidate in items:
+                tabs = leading_tabs(candidate)
+                level = min(8, parent_level + len(tabs) - baseline)
+                set_property(candidate, "pStyle", property_node("pStyle", "CtrlAlt1"))
+                if level:
+                    numbering = ET.Element(w("numPr"))
+                    numbering.append(property_node("ilvl", str(level)))
+                    numbering.append(property_node("numId", bullet_num_id))
+                    set_property(candidate, "numPr", numbering)
+                for tab in tabs:
+                    tab.getparent().remove(tab)
+                indent = one(candidate, "./w:pPr/w:ind")
+                if indent is not None:
+                    indent.getparent().remove(indent)
+        check.issue("Перечисление после вводной строки", flat(plain(paragraph))[:110],
+                    f"Сплошной текст, пунктов: {len(items)}", "Маркированный список шаблона", apply_list)
+
+
 def narrative_styles(check, parts):
     body = one(parts[MAIN], "./w:body")
+    catalog = styles(parts[STYLES])
+    bullet_style = catalog.get("CtrlAlt1")
+    if bullet_style is not None:
+        bullet_num_id = one(bullet_style, "./w:pPr/w:numPr/w:numId/@w:val")
+        if bullet_num_id:
+            narrative_enumerations(check, body, bullet_num_id)
+    normal = {sid for sid, definition in catalog.items() if name(definition).casefold() in {"normal", "обычный"}}
     in_content = False
     for paragraph in body.findall(w("p")):
         sid = style(paragraph)
         if sid in BODY_HEADS:
             in_content = True
         text = flat(plain(paragraph))
-        if not in_content or sid not in ("", "a") or not text:
+        if not in_content or sid not in normal | {""} or not text:
             continue
-        if xp(paragraph,"./w:pPr/w:numPr|./w:pPr/w:outlineLvl|./w:pPr/w:sectPr|.//w:fldChar|.//w:fldSimple|.//w:drawing|.//w:object"):
+        if xp(paragraph, "./w:pPr/w:outlineLvl|./w:pPr/w:sectPr|.//w:drawing|.//w:pict|.//w:object"):
             continue
-        if any(node.tag.endswith(("}oMath","}oMathPara")) for node in paragraph.iter()):
+        if any(node.tag.endswith(("}oMath", "}oMathPara")) for node in paragraph.iter()):
             continue
-        sentence = len(text)>=70 and text[0].isupper() and text[-1] in ".;:" and not text.isupper()
-        bullet = re.fullmatch(r"[-–—]\s+[а-яё][\s\S]{20,}[.;]",text)
-        if not (sentence or bullet):
+        fields = xp(paragraph, ".//w:instrText/text()|.//w:fldSimple/@w:instr")
+        if fields and any(not re.match(r"^\s*REF\s", field, re.I) for field in fields if field.strip()):
             continue
-        check.issue("Роль абзаца",text[:110],"Обычный абзац в основной части",
-                    "Стиль «ОСНОВНОЙ»; текст и выделения сохранены",
-                    lambda paragraph=paragraph: set_property(paragraph,"pStyle",property_node("pStyle","CtrlAlt0")))
+        if not fields and xp(paragraph, ".//w:fldChar"):
+            continue
+        if xp(paragraph, "./w:pPr/w:numPr"):
+            target = inferred_paragraph_role(paragraph, catalog, parts.get(NUMBERING))
+            if target not in {"CtrlAlt1", "CtrlAlt2"}:
+                continue
+        else:
+            words = re.findall(r"[А-Яа-яЁё]{2,}", text)
+            sentence = (len(words) >= 5 and text[0].isupper() and text[-1] in ".;:"
+                        and not text.isupper()
+                        and not re.match(r"^(?:таблица|рисунок|рис\.|продолжение таблицы|где)\s", text, re.I))
+            bullet = re.fullmatch(r"[-–—]\s+[А-Яа-яЁё][\s\S]{20,}[.;]", text)
+            if not (sentence or bullet):
+                continue
+            target = "CtrlAlt0"
+        check.issue("Роль абзаца", text[:110], "Абзац в основной части",
+                    f"Стиль «{name(catalog[target])}»; текст и выделения сохранены",
+                    lambda paragraph=paragraph, target=target: set_property(paragraph, "pStyle",
+                                                                             property_node("pStyle", target)))
 
 
 def formula_definitions(tree):
@@ -2399,6 +2586,46 @@ def expose_cover_pages(document):
     body.remove(cover)
 
 
+def fit_page_number_frames(archive, parts, findings):
+    relations = "word/_rels/document.xml.rels"
+    if relations not in archive.namelist():
+        return
+    targets = {item.get("Id"): item.get("Target") for item in read(archive, relations)
+               if item.get("Type", "").endswith("/footer")}
+    relationship_id = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    active = {}
+    margins = {}
+    for section in xp(parts[MAIN], ".//w:sectPr"):
+        for ref in section.findall(w("footerReference")):
+            target = targets.get(ref.get(relationship_id), "")
+            active[val(ref, "type")] = target.lstrip("/") if target.startswith("/") else "word/" + target
+        right = one(section, "./w:pgMar/@w:right")
+        if right is None or not right.isdecimal():
+            continue
+        for part in set(active.values()):
+            margins[part] = min(margins.get(part, int(right)), int(right))
+
+    for part, margin in margins.items():
+        footer = parts.get(part)
+        if footer is None:
+            continue
+        for anchor in footer.xpath(".//*[local-name()='anchor']"):
+            fields = xp(anchor, ".//w:instrText/text()|.//w:fldSimple/@w:instr")
+            if not any(re.match(r"^\s*PAGE(?:\s|$)", field) for field in fields):
+                continue
+            offset = next(iter(anchor.xpath("./*[local-name()='positionH' and @relativeFrom='rightMargin']"
+                                            "/*[local-name()='posOffset']")), None)
+            extent = next(iter(anchor.xpath("./*[local-name()='extent']/@cx")), "")
+            if offset is None or not extent.isdecimal() or not (offset.text or "").lstrip("-").isdecimal():
+                continue
+            # Reserve 12 pt beyond the center for the width of the page number.
+            rightmost = (margin - 240) * 635 - int(extent) // 2
+            if int(offset.text) > rightmost:
+                offset.text = str(rightmost)
+                findings.append(Finding("Номер страницы в колонтитуле", part, "Поле номера выходит за правый край",
+                                        "Поле сдвинуто внутрь страницы с учётом полей секций", "исправлено"))
+
+
 def checks(source, out, mode, stage):
     if sha256(TEMPLATE.read_bytes()).hexdigest() != TEMPLATE_HASH:
         raise ValueError("Шаблон не совпадает с версией профиля КДФП")
@@ -2418,6 +2645,7 @@ def checks(source, out, mode, stage):
         expose_cover_pages(parts[MAIN])
         before = snapshot(parts, stage)
         findings, _ = run_checks(parts, ref, table_style, True, stage)
+        fit_page_number_frames(src, parts, findings)
         if mode == "check":
             for item in findings:
                 if item.status == "исправлено":
