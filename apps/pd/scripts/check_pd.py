@@ -104,6 +104,7 @@ def same_xml(left, right):
 
 def normalized_style(label):
     label = re.sub(r"^!*кдфп[_ ]*", "", label.casefold()).strip()
+    label = re.sub(r"^!цп[_ ]+!*", "", label)
     label = re.sub(r"\s*\(ctrl[^)]*\)|\bномер\b", "", label).strip()
     return flat(label)
 
@@ -117,12 +118,16 @@ def mapping(old, new, table_style):
         "нумерованный список": "нумерованный", "приложения буквы": "приложения",
         "приложения цифры": "приложения", "кпк таблица шапка": "таблица шапка",
         "кпк таблица текст": "таблица текст",
+        "list number": "нумерованный", "list bullet": "маркированный",
     }
     result = {}
     for key, s in old.items():
         kind, label = val(s, "type"), name(s).casefold()
         normalized = normalized_style(label)
-        mapped = by_name.get((kind, label)) or by_role.get((kind, aliases.get(normalized, normalized)))
+        role = aliases.get(normalized, normalized)
+        if kind == "paragraph" and normalized == "текст" and label.startswith("!цп"):
+            role = "основной"
+        mapped = by_name.get((kind, label)) or by_role.get((kind, role))
         if not mapped and kind == "table":
             if label == "table normal":
                 mapped = by_name.get(("table", "normal table"))
@@ -130,6 +135,19 @@ def mapping(old, new, table_style):
                 mapped = table_style or by_name.get(("table", "table grid"))
         if mapped:
             result[key] = mapped
+    for key, definition in old.items():
+        if key in result or val(definition, "type") != "character":
+            continue
+        linked = one(definition, "./w:link/@w:val")
+        replacement = new.get(result.get(linked))
+        if replacement is None or val(replacement, "type") != "paragraph":
+            continue
+        # A linked font-only style can follow the equivalent template paragraph.
+        if xp(definition, "./w:rPr/*[not(self::w:rFonts)]"):
+            continue
+        character = one(replacement, "./w:link/@w:val")
+        if character in new and val(new[character], "type") == "character":
+            result[key] = character
     return result
 
 

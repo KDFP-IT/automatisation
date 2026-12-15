@@ -64,6 +64,7 @@ services:
       - audit-data:/data
 
 volumes:
+  pd-work:
   portal-data:
   bookmarks-data:
   audit-data:

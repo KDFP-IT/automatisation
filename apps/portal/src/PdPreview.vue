@@ -11,6 +11,7 @@ const occupied = computed(() => busy.value || !!active.value)
 let timer
 let poller
 let polling = false
+let seenCompletion
 
 async function refreshCheckStatus() {
   if (polling) return
@@ -24,6 +25,20 @@ async function refreshCheckStatus() {
       stopping.value = false
     }
     active.value = status.active ? status : null
+    if (status.completed && status.completed !== seenCompletion && !busy.value) {
+      const completed = await fetch('/pd/api/check/latest', { cache: 'no-store' })
+      if (completed.ok && !busy.value) {
+        const { id, result: report } = await completed.json()
+        if (id !== status.completed || busy.value) return
+        seenCompletion = id
+        if (report.cancelled) stopped.value = true
+        else if (report.error) error.value = report.error
+        else {
+          page.value = 1
+          result.value = report
+        }
+      }
+    }
   } catch {
     // A transient connection failure must not clear an active check.
   } finally {
@@ -89,16 +104,17 @@ async function runCheck() {
   result.value = null
   error.value = ''
   try {
-    const response = await fetch('/pd/api/check', { method: 'POST', body })
+    const response = await fetch('/pd/api/check?background=1', { method: 'POST', body })
     if (response.status === 401 || response.status === 403) throw new Error('Войдите в портал заново.')
-    if (response.status === 413) throw new Error('Файл превышает лимит 64 МБ.')
+    if (response.status === 413) throw new Error('Файл превышает лимит 1 ГиБ.')
     if (!(response.headers.get('content-type') || '').includes('application/json')) {
       throw new Error('Обработчик недоступен. Повторите позже.')
     }
     const data = await response.json()
     if (!response.ok) throw new Error(data.error)
-    if (data.cancelled) stopped.value = true
-    else result.value = data
+    if (data.accepted) {
+      active.value = { id: data.id, own: true, stage: 'Чтение документа', step: 'template', file: file.value.name }
+    }
   } catch (problem) {
     error.value = problem.message
   } finally {
@@ -122,7 +138,7 @@ const checks = [
   ['references', 'Нумерация и ссылки', 'Номера таблиц и цели перекрёстных ссылок.'],
   ['tables', 'Разбивка таблиц', 'Переносы, шапки и номера граф на листах продолжения.'],
   ['contents', 'Оглавление', 'Сверка номеров страниц с расположением заголовков.'],
-  ['release', 'Итоговая проверка', 'Границы страниц, колонтитулы и предпросмотр в LibreOffice.'],
+  ['release', 'Итоговая проверка', 'Границы страниц, колонтитулы и предпросмотр документа.'],
 ]
 const activeStep = computed(() => checks.findIndex(([id]) => id === active.value?.step))
 </script>
@@ -133,7 +149,7 @@ const activeStep = computed(() => checks.findIndex(([id]) => id === active.value
     <div class="mt-5 flex flex-wrap items-center gap-3">
       <h1 class="text-[30px] font-bold leading-tight tracking-[-0.035em] sm:text-4xl text-highlighted">Оформление ПД</h1>
     </div>
-    <p class="mt-3 text-base leading-relaxed text-muted">Проверка и исправление DOCX по шаблону КДФП. Вёрстка проверяется в LibreOffice и может отличаться в Microsoft Word.</p>
+    <p class="mt-3 text-base leading-relaxed text-muted">Проверка и исправление DOCX по шаблону КДФП.</p>
 
     <div class="mt-8 grid items-start gap-6 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
       <UCard>
@@ -218,8 +234,8 @@ const activeStep = computed(() => checks.findIndex(([id]) => id === active.value
             <span>Лист {{ page }} из {{ result.pages }}</span>
             <UButton color="neutral" variant="outline" :disabled="page === result.pages" @click="page++">Далее</UButton>
           </div>
-          <div class="rounded-lg border border-default bg-muted p-2 sm:p-3">
-            <img :key="page" class="mx-auto max-h-[58vh] w-auto max-w-full border border-default"
+          <div class="flex h-[58vh] items-center justify-center overflow-hidden rounded-lg border border-default bg-muted p-2 sm:p-3">
+            <img class="block max-h-full max-w-full object-contain"
               :src="'/pd/api/jobs/' + result.job + '/page/' + page" :alt="'Лист ' + page">
           </div>
         </section>

@@ -552,16 +552,7 @@ def split_continuations(source, pdf_path, output, prepare=False):
                     cut = min(hits)
                 while cut>len(headers) and core.xp(rows[cut],".//w:vMerge[not(@w:val='restart')]"):
                     cut -= 1
-                if not cuts and len(rows) > 30 and core.xp(table, ".//w:vMerge"):
-                    # The old table otherwise may spill the tail of a merged group
-                    # onto a page before the first continuation caption.
-                    # Start the continuation with that complete group.
-                    earlier = cut - 1
-                    while earlier > len(headers) and (earlier not in data_starts or core.xp(rows[earlier], ".//w:vMerge[not(@w:val='restart')]")):
-                        earlier -= 1
-                    if earlier > (cuts[-1] if cuts else len(headers)):
-                        cut = earlier
-                if not prepare and (len(headers) >= 3 or (first_row_on_next_page and not cuts)) and cut - 1 in data_starts:
+                if not prepare and first_row_on_next_page and not cuts and cut - 1 in data_starts:
                     previous = cut - 1
                     if previous > (cuts[-1] if cuts else len(headers)) and not core.xp(
                         rows[previous], ".//w:vMerge[not(@w:val='restart')]"
