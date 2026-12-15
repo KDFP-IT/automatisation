@@ -223,6 +223,9 @@ const activeStep = computed(() => checks.findIndex(([id]) => id === active.value
           </UButton>
         </div>
       </template>
+      <UAlert v-if="result.download && result.release_blocked" color="warning" variant="subtle" class="mb-5"
+        title="Документ обработан с замечаниями"
+        description="Файл доступен для скачивания. Проверьте оставшиеся замечания перед использованием." />
       <UAlert v-if="!result.download" color="warning" variant="subtle" class="mb-5"
         title="Скачивание пока недоступно"
         description="Проверка выявила обязательные замечания. Предпросмотр доступен ниже." />

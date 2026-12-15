@@ -102,8 +102,16 @@ def page_numbers(source, pdf_path, target=None):
             body = key(text)
             is_toc = len(re.findall(r"\.{5,}", text)) >= 2
             foot = [w["text"] for w in page.extract_words()
-                    if w["x0"] > page.width * .90 and w["top"] > page.height * .86
-                    and w["text"].isdigit()]
+                    if w["x0"] > page.width * .88 and w["top"] > page.height * .86
+                    and w["text"].isdecimal()]
+            # A floating PAGE field may be rendered in the upper margin.
+            # Accept only an isolated line continuing the verified sequence.
+            if not foot and pages and len(pages[-1][2]) == 1:
+                expected = str(int(next(iter(pages[-1][2]))) + 1)
+                if expected in [line.strip() for line in text.splitlines()[:3]]:
+                    foot = [w["text"] for w in page.extract_words()
+                            if w["x0"] > page.width * .88 and w["top"] < page.height * .15
+                            and w["text"] == expected]
             pages.append((body, is_toc, set(foot), [key(line) for line in text.splitlines()]))
     changed = 0
     unmatched = []
@@ -124,7 +132,7 @@ def page_numbers(source, pdf_path, target=None):
             while heading is not None and heading.tag != core.w("p"):
                 heading = heading.getparent()
             query = key(core.plain(heading))[:100] if heading is not None else ""
-            numbered = re.match(r"^\s*(\d+(?:\.\d+)+)\s+",label)
+            numbered = re.match(r"^\s*(\d+(?:\.\d+)*)\s+",label)
             visible = key(core.plain(heading)) if heading is not None else ""
             def matching_pages(query, appendix=False):
                 if not query:
@@ -135,6 +143,13 @@ def page_numbers(source, pdf_path, target=None):
                                 if not appendix or re.fullmatch(r"приложение[а-яёa-z0-9]{1,3}", lines[i]))]
 
             matches = matching_pages(key(numbered[1]) + visible) if numbered and visible else []
+            if not matches and numbered and len(visible) > 100:
+                # Match the entire numbered heading even when wrapped across many lines.
+                full = key(numbered[1]) + visible
+                matches = [footer for body, is_toc, footer, lines in pages
+                           if not is_toc and full in body and any(
+                               line.startswith(key(numbered[1])) and full.startswith(line)
+                               for line in lines)]
             if not matches and heading is not None and core.style(heading) == "CtrlAltP":
                 if re.match(r"приложение[а-яёa-z0-9]", visible):
                     # Prefer the cover heading near the top of the page over

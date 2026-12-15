@@ -376,7 +376,7 @@ def process_check(current, directory):
             unresolved = [core.asdict(f) for f in findings if f.status in
                           ("нужно решение", "не проверено", "ошибка", "можно исправить")]
             visual_rules = {"Размещение титульных страниц", "Пагинация и внешний вид",
-                            "Продолжение таблицы", "Условные требования", "Перекрёстная ссылка"}
+                            "Продолжение таблицы", "Условные требования", "Перекрёстная ссылка", "Скрытый текст", "Особый фрагмент"}
             blocking = [finding for finding in unresolved if
                         finding["rule"] not in visual_rules or finding["status"] in
                         ("ошибка", "можно исправить")]
@@ -392,13 +392,12 @@ def process_check(current, directory):
                     "directory": directory, "owner": current["owner"],
                     "created": time.monotonic(), "pdf": pdf, "pages": result["pages"],
                     "filename": Path(current["file"]).stem + " — оформление КДФП.docx",
-                    "candidate": candidate if ready else None,
-                    "sha256": gate.digest(candidate) if ready else None,
+                    "candidate": candidate,
+                    "sha256": gate.digest(candidate),
                 }
             retained = True
             review_data = {"job": str(job_id), "release_blocked": not ready, "ready": ready}
-            if ready:
-                review_data["download"] = f"/pd/api/jobs/{job_id}/download"
+            review_data["download"] = f"/pd/api/jobs/{job_id}/download"
         return {
             **review_data,
             "file": current["file"], "pages": result["pages"],
