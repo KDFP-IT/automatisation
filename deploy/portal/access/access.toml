@@ -18,4 +18,4 @@ groups = ["CN=KDFP-Trench,OU=KDFP,DC=kdfp,DC=ru"]
 groups = ["CN=KDFP-KAC,OU=KDFP,DC=kdfp,DC=ru"]
 
 [tools.pd]
-groups = []
+groups = ["CN=KDFP-Portal-Users,OU=KDFP,DC=kdfp,DC=ru"]

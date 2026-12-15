@@ -119,10 +119,10 @@ function selectFile(selected) {
 const checks = [
   ['template', 'Шаблон и оформление', 'Стили, шрифты, заголовки, списки, заливки таблиц, подписи рисунков и формулы.'],
   ['titles', 'Титулы и служебные страницы', 'Обложка, титульный лист, таблица изменений, сведения и список исполнителей.'],
-  ['references', 'Нумерация и ссылки', 'Совпадение номеров таблиц в Word и LibreOffice, цели перекрёстных ссылок.'],
+  ['references', 'Нумерация и ссылки', 'Номера таблиц и цели перекрёстных ссылок.'],
   ['tables', 'Разбивка таблиц', 'Переносы, шапки и номера граф на листах продолжения.'],
   ['contents', 'Оглавление', 'Сверка номеров страниц с расположением заголовков.'],
-  ['release', 'Итоговая проверка', 'Рендер Word, границы страниц и колонтитулы, подготовка предпросмотра и DOCX.'],
+  ['release', 'Итоговая проверка', 'Границы страниц, колонтитулы и предпросмотр в LibreOffice.'],
 ]
 const activeStep = computed(() => checks.findIndex(([id]) => id === active.value?.step))
 </script>
@@ -133,7 +133,7 @@ const activeStep = computed(() => checks.findIndex(([id]) => id === active.value
     <div class="mt-5 flex flex-wrap items-center gap-3">
       <h1 class="text-[30px] font-bold leading-tight tracking-[-0.035em] sm:text-4xl text-highlighted">Оформление ПД</h1>
     </div>
-    <p class="mt-3 text-base leading-relaxed text-muted">Проверка и исправление DOCX по шаблону КДФП</p>
+    <p class="mt-3 text-base leading-relaxed text-muted">Проверка и исправление DOCX по шаблону КДФП. Вёрстка проверяется в LibreOffice и может отличаться в Microsoft Word.</p>
 
     <div class="mt-8 grid items-start gap-6 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
       <UCard>

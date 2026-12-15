@@ -39,6 +39,8 @@ services:
   auth:
     <<: *service
     image: ${AUTH_IMAGE:-kdfp-portal-auth:1.0.0}
+    labels:
+      kdfp.portal.access-revision: "${PORTAL_ACCESS_REVISION:-}"
     environment:
       AUTH_OPEN: "${AUTH_OPEN:-0}"
       AUTH_MODE: "${AUTH_MODE:-local}"
