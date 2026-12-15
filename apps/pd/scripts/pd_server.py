@@ -3,7 +3,7 @@ import time
 from uuid import uuid4
 import tempfile
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from zipfile import ZipFile
 
 from flask import Flask, request, send_file
@@ -16,9 +16,11 @@ from release_pd import pdf_checks, render
 
 SOFFICE = shutil.which("soffice")
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
+MAX_DOCUMENT_BYTES = 1024 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = MAX_DOCUMENT_BYTES + 1024 * 1024
 active_lock = Lock()
 active_check = None
+completed_checks = {}
 
 
 class CheckCancelled(Exception):
@@ -31,14 +33,28 @@ def check_status():
     if not owner:
         return {"error": "Войдите в портал."}, 401
     with active_lock:
+        finished = completed_checks.get(owner)
+        completion = {"completed": finished[0]} if finished and time.monotonic() - finished[1] < retention_seconds else {}
         if active_check is None:
-            return {"active": False}
+            return {"active": False, **completion}
         own = active_check["owner"] == owner
-        return {"active": True, "own": own, "id": active_check["id"] if own else None,
+        return {**completion, "active": True, "own": own, "id": active_check["id"] if own else None,
                 "file": active_check["file"] if own else None,
                 "stage": active_check["stage"], "step": active_check["step"],
                 "stopping": active_check["cancel"].is_set(),
                 "elapsed": int(time.monotonic() - active_check["started"])}
+
+
+@app.get("/pd/api/check/latest")
+def latest_check():
+    owner = request.headers.get("X-Auth-User")
+    if not owner:
+        return {"error": "Войдите в портал."}, 401
+    with active_lock:
+        completed = completed_checks.get(owner)
+        if completed and time.monotonic() - completed[1] < retention_seconds:
+            return {"id": completed[0], "result": completed[2]}
+    return {"error": "Результат проверки недоступен."}, 404
 
 
 @app.post("/pd/api/check/<uuid:check_id>/cancel")
@@ -60,11 +76,16 @@ jobs_lock = Lock()
 retention_seconds = 1800
 
 
-def get_job(job_id):
+def prune_jobs():
     with jobs_lock:
         for expired_id, job in list(jobs.items()):
             if time.monotonic() - job["created"] > retention_seconds:
                 jobs.pop(expired_id)["directory"].cleanup()
+
+
+def get_job(job_id):
+    prune_jobs()
+    with jobs_lock:
         job = jobs.get(job_id)
         return job if job and job["owner"] == request.headers.get("X-Auth-User") else None
 
@@ -123,7 +144,7 @@ def compact_separator_spacing(candidate, output):
         if not block:
             return False
         blanks = [p for p in block[1:] if core.empty_p(p) and not core.page_break(p)]
-        if len(blanks) < 2:
+        if not blanks:
             return False
         for paragraph in blanks:
             spacing = core.ET.Element(core.w("spacing"), {
@@ -138,7 +159,7 @@ def compact_separator_spacing(candidate, output):
 @app.get("/pd/api/health")
 def health():
     if not SOFFICE:
-        return {"error": "LibreOffice недоступен. Сообщите администратору."}, 503
+        return {"error": "Сервис проверки вёрстки недоступен. Сообщите администратору."}, 503
     return {"status": "ready"}
 
 
@@ -159,7 +180,51 @@ def check():
         current = {"id": str(uuid4()), "owner": owner, "file": upload.filename,
                    "started": time.monotonic(), "stage": "Чтение документа", "step": "template", "cancel": Event()}
         active_check = current
+        completed_checks.pop(owner, None)
 
+    directory = None
+    try:
+        directory = tempfile.TemporaryDirectory(prefix="pd-")
+        input_path = Path(directory.name) / "input.docx"
+        upload.save(input_path)
+        if input_path.stat().st_size > MAX_DOCUMENT_BYTES:
+            directory.cleanup()
+            with active_lock:
+                active_check = None
+            return {"error": "Файл превышает лимит 1 ГиБ."}, 413
+        if request.args.get("background") == "1":
+            Thread(target=run_check, args=(current, directory), daemon=True).start()
+            return {"accepted": True, "id": current["id"]}, 202
+    except Exception:
+        if directory is not None:
+            directory.cleanup()
+        with active_lock:
+            active_check = None
+        app.logger.exception("Could not start PD check")
+        return {"error": "Не удалось принять документ."}, 500
+    return run_check(current, directory)
+
+
+def run_check(current, directory):
+    global active_check
+    try:
+        response = process_check(current, directory)
+        payload = response[0] if isinstance(response, tuple) else response
+        return response
+    finally:
+        with active_lock:
+            now = time.monotonic()
+            for owner, (_, finished, _) in list(completed_checks.items()):
+                if now - finished >= retention_seconds:
+                    del completed_checks[owner]
+            if "payload" in locals():
+                while len(completed_checks) >= 8:
+                    completed_checks.pop(next(iter(completed_checks)))
+                completed_checks[current["owner"]] = (current["id"], now, payload)
+            active_check = None
+
+
+def process_check(current, directory):
     def check_cancel():
         if current["cancel"].is_set():
             raise CheckCancelled
@@ -170,17 +235,14 @@ def check():
             current["stage"] = stage
             current["step"] = step
 
-    directory = None
     retained = False
     try:
-        directory = tempfile.TemporaryDirectory(prefix="pd-")
         work = Path(directory.name)
 
         def render_candidate(document):
             return render(SOFFICE, document, work / "pdf", work / "profile", check_cancel=check_cancel)
 
         input_path = work / "input.docx"
-        upload.save(input_path)
         checkpoint("template", "Применение шаблона")
         findings, candidate = core.checks(input_path, work, "fix", "before-expertise")
         toc_candidate = work / "toc.docx"
@@ -200,11 +262,20 @@ def check():
                                          "Восстановлены по однозначно совпадающим заголовкам.", "исправлено"))
         extra, candidate = template_specific.apply(candidate, work / "template-rules.docx", core.TEMPLATE)
         findings.extend(extra)
+        compact = work / "executor-spacing.docx"
+        if compact_separator_spacing(candidate, compact):
+            candidate = compact
+            findings.append(core.Finding(
+                "Информация об исполнителе", "Служебный лист",
+                "Интервалы пустых строк",
+                "Уменьшены интервалы, чтобы телефон и E-mail помещались на одном листе.",
+                "исправлено",
+            ))
         before_title = candidate
         sizes = [16, 16]
         candidate = work / "formatted.docx"
         names, trimmed_headers = layout_repairs.titles_and_refs(before_title, candidate, sizes)
-        checkpoint("titles", "Проверка титульных листов в LibreOffice")
+        checkpoint("titles", "Проверка титульных листов")
         pdf = render_candidate(candidate)
         for index, name in enumerate(names):
             if layout_repairs.title_overflows(pdf, candidate, index, name, sizes[index]):
@@ -218,20 +289,6 @@ def check():
                                             ("Обложка", "Титульный лист")[index],
                                             "При 16 пт название или нижняя строка титула не помещается" if size == 14 else "Кегль исходника",
                                             f"Название объекта оформлено кеглем {size} пт.", "исправлено"))
-        result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
-        if any("исполнителе" in error for error in result["errors"]):
-            retry = work / "compact.docx"
-            if compact_separator_spacing(candidate, retry):
-                retry_pdf = render_candidate(retry)
-                checked = pdf_checks(retry_pdf, retry, check_cancel=check_cancel)
-                if not any("исполнителе" in error for error in checked["errors"]):
-                    candidate, pdf = retry, retry_pdf
-                    findings.append(core.Finding(
-                        "Информация об исполнителе", "Служебный лист",
-                        "E-mail на отдельной странице",
-                        "Уменьшены интервалы пустых строк. Весь блок помещается на одном листе.",
-                        "исправлено",
-                    ))
         checkpoint("references", "Проверка перекрёстных ссылок")
         linked = work / "linked.docx"
         references, created, recovered, static = layout_repairs.repair_references(candidate, pdf, linked)
@@ -274,11 +331,11 @@ def check():
             pdf = render_candidate(candidate)
             still_changed, unmatched = toc_repair.page_numbers(candidate, pdf)
             findings.append(core.Finding("Номера страниц", "Оглавление", f"Устаревших номеров: {changed}",
-                                        "Обновлены по рендеру LibreOffice.", "исправлено"))
+                                        "Обновлены по фактическому расположению заголовков.", "исправлено"))
         if unmatched:
             findings.append(core.Finding("Номера страниц", "Оглавление", f"Не удалось подтвердить записей: {len(unmatched)}",
                                         "; ".join(unmatched[:4]), "не проверено"))
-        checkpoint("release", "Проверка итогового документа в LibreOffice")
+        checkpoint("release", "Проверка итоговой вёрстки")
         result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
         if still_changed:
             result["errors"].append("После обновления оглавления изменилась вёрстка.")
@@ -303,7 +360,7 @@ def check():
         findings = [f for f in findings if f.rule != "Ссылка" or f.where in still_broken]
         review_data = {}
         if pdf.is_file():
-            get_job("")
+            prune_jobs()
             with ZipFile(candidate) as output, ZipFile(core.TEMPLATE) as template:
                 if output.read(core.STYLES) != template.read(core.STYLES):
                     result["errors"].append("Каталог стилей отличается от шаблона.")
@@ -323,9 +380,9 @@ def check():
                 if len(jobs) >= 8:
                     jobs.pop(next(iter(jobs)))["directory"].cleanup()
                 jobs[job_id.hex] = {
-                    "directory": directory, "owner": request.headers["X-Auth-User"],
+                    "directory": directory, "owner": current["owner"],
                     "created": time.monotonic(), "pdf": pdf, "pages": result["pages"],
-                    "filename": Path(upload.filename).stem + " — оформление КДФП.docx",
+                    "filename": Path(current["file"]).stem + " — оформление КДФП.docx",
                     "candidate": candidate if ready else None,
                     "sha256": gate.digest(candidate) if ready else None,
                 }
@@ -335,7 +392,7 @@ def check():
                 review_data["download"] = f"/pd/api/jobs/{job_id}/download"
         return {
             **review_data,
-            "file": upload.filename, "pages": result["pages"],
+            "file": current["file"], "pages": result["pages"],
             "findings": [core.asdict(f) for f in findings],
             "errors": result["errors"],
         }
@@ -347,12 +404,8 @@ def check():
         app.logger.exception("PD preparation failed")
         return {"error": "Не удалось обработать DOCX. Проверьте формат файла."}, 422
     finally:
-        try:
-            if directory is not None and not retained:
-                directory.cleanup()
-        finally:
-            with active_lock:
-                active_check = None
+        if not retained:
+            directory.cleanup()
 
 
 if __name__ == "__main__":

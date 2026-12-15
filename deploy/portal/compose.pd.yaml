@@ -11,6 +11,8 @@ services:
     security_opt: [no-new-privileges:true]
     tmpfs:
       - /tmp:size=512m,mode=1777
+    volumes:
+      - pd-work:/pd-work
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/pd/api/health', timeout=3).close()"]
       interval: 15s
