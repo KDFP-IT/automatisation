@@ -13,6 +13,23 @@ def norm(text):
 def titles_and_refs(source, output, sizes=(16, 16)):
     with ZipFile(source) as archive:
         tree = core.read(archive, core.MAIN)
+        # Empty paragraphs between a full table and the section boundary can
+        # push the boundary onto a separate page. Keep all section metadata.
+        for end in core.xp(tree, "./w:body/w:p[w:pPr/w:sectPr]"):
+            group = []
+            node = end
+            while node is not None and node.tag == core.w("p") and not core.xp(
+                    node, "./*[not(self::w:pPr)]|./w:pPr/w:pageBreakBefore|./w:pPr/w:numPr"):
+                if node is not end and core.xp(node,"./w:pPr/w:sectPr"):
+                    break
+                group.append(node)
+                node = node.getprevious()
+            if node is not None and node.tag == core.w("tbl"):
+                for p in group:
+                    spacing = core.ET.Element(core.w("spacing"), {
+                        core.w("before"):"0",core.w("after"):"0",
+                        core.w("line"):"20",core.w("lineRule"):"exact"})
+                    core.set_property(p,"spacing",spacing)
         names = []
         for index, table in enumerate(core.xp(tree, "./w:body/w:tbl")[:2]):
             lines = core.object_title_paragraphs(table)
@@ -40,7 +57,7 @@ def titles_and_refs(source, output, sizes=(16, 16)):
 
 
 CROSS_REFERENCE = re.compile(
-    r"\b(?P<kind>таблиц[аеуы]|рисун(?:ок|ке|ку|ка|ком))\s+(?P<number>\d+(?:\.\d+)*)(?![\d]|\.\d)",
+    r"\b(?P<kind>таблиц(?:ах|ам|ей|[аеуы])|рисун(?:ок|ке|ку|ка|ком))\s+(?P<number>\d+(?:\.\d+)*)(?![\d]|\.\d)",
     re.I,
 )
 
@@ -538,6 +555,16 @@ def has_authored_continuation(table, number):
         core.flat(core.plain(following)), re.I))
 
 
+def table_pattern(label, number=None):
+    text = norm(label).strip("–-‒—")
+    literal = re.match(r"таблица(\d+(?:\.\d+)*)[–—‒−-]", text)
+    if literal:
+        number = number or literal[1]
+        text = text[literal.end():]
+    token = re.escape(number) if number else r"\d+(?:\.\d+)*"
+    return rf"таблица({token})[–—‒−-]?" + re.escape(text[:55])
+
+
 def split_continuations(source, pdf_path, output, prepare=False):
     with pdfplumber.open(pdf_path) as pdf:
         pages = [(norm(page.extract_text() or ""), page.extract_words(),
@@ -562,8 +589,8 @@ def split_continuations(source, pdf_path, output, prepare=False):
             grid_count = len(core.xp(table, "./w:tblGrid/w:gridCol"))
             numbered_headers = [i for i in headers if is_number_row(rows[i], grid_count)]
             repeat_full_header = len(headers) - len(numbered_headers) > 4
-            heading = norm(core.plain(title)).strip("–-‒—")
-            pattern = r"таблица(\d+(?:\.\d+)*)[–—‒−-]?" + re.escape(heading[:55])
+
+            pattern = table_pattern(core.plain(title))
             starts = [i for i,(text,_,_) in enumerate(pages) if re.search(pattern,text)]
             if len(starts) != 1:
                 continue
@@ -582,7 +609,22 @@ def split_continuations(source, pdf_path, output, prepare=False):
                 continue
             ids = {core.flat(core.plain(row.find(core.w("tc")))):i
                    for i,row in enumerate(rows) if i not in headers and row.find(core.w("tc")) is not None}
-            data_starts = {index for token, index in ids.items() if token.isdigit()}
+            data_starts = {i for i,row in enumerate(rows) if i not in headers
+                           and row.find(core.w("tc")) is not None
+                           and core.flat(core.plain(row.find(core.w("tc")))).isdigit()}
+            restarted = len(data_starts) > sum(token.isdigit() for token in ids)
+            # Local item numbers restart in each group. Identify the first
+            # visible row by its unique description, including subtotal rows.
+            descriptions = {}
+            if restarted:
+                for i,row in enumerate(rows):
+                    if i in headers:
+                        continue
+                    cells = row.findall(core.w("tc"))
+                    if len(cells)>1:
+                        label = norm(core.plain(cells[1]))[:18]
+                        if len(label)>=10:
+                            descriptions.setdefault(label,[]).append(i)
             row_labels = {}
             for index, row in enumerate(rows):
                 cell = row.find(core.w("tc"))
@@ -602,7 +644,13 @@ def split_continuations(source, pdf_path, output, prepare=False):
                     break
                 tokens = [w["text"] for w in words if 60 < w["x0"] < 77 and 65 < w["top"] < 740
                           and w["text"].isdigit() and w["text"] in ids]
-                if len(visible) >= 2 and not data_starts:
+                if restarted:
+                    hits = [indices[0] for label,indices in descriptions.items()
+                            if len(indices)==1 and label in text and indices[0] > (cuts[-1] if cuts else len(headers)-1)]
+                    if not hits:
+                        break
+                    cut = min(hits)
+                elif len(visible) >= 2 and not data_starts:
                     cut = min(visible)
                     anchor = ""
                 elif tokens and data_starts:
@@ -628,6 +676,10 @@ def split_continuations(source, pdf_path, output, prepare=False):
                     if not hits:
                         break
                     cut = min(hits)
+                # An empty separator can overflow alone with the repeated
+                # header. Move its preceding item with it on a restarted list.
+                if restarted and cut > len(headers)+2 and core.empty_cover_spacer(rows[cut-1]) and cut-2 in data_starts:
+                    cut -= 2
                 while cut>len(headers) and core.xp(rows[cut],".//w:vMerge[not(@w:val='restart')]"):
                     cut -= 1
                 if not prepare and first_row_on_next_page and not cuts and cut - 1 in data_starts:
@@ -735,7 +787,7 @@ def verify_continuations(pdf_path, records, source=None):
     pages = [norm(text) for text in raw_pages]
     errors = []
     for label, number, count, anchor in records:
-        pattern = r"таблица" + re.escape(number) + r"[–—‒−-]?" + re.escape(norm(label).strip("–-‒—")[:55])
+        pattern = table_pattern(label, number)
         start = next((i for i, page in enumerate(pages) if re.search(pattern,page)), None)
         if start is None:
             errors.append(f"Таблица {number}: заголовок после верстки не найден.")
