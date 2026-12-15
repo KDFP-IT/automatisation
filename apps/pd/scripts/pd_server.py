@@ -1,3 +1,4 @@
+import subprocess
 import shutil
 import time
 from uuid import uuid4
@@ -406,6 +407,8 @@ def process_check(current, directory):
         }
     except CheckCancelled:
         return {"cancelled": True}
+    except subprocess.TimeoutExpired as error:
+        return {"error": f"Рендер документа не завершился за {error.timeout // 60} мин."}, 422
     except (ValueError, KeyError) as error:
         return {"error": str(error)}, 422
     except Exception:

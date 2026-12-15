@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from zipfile import ZipFile
+from PIL import Image, UnidentifiedImageError
 import check_pd as core
 
 CATEGORIES = ['титулы', 'стили', 'шрифты', 'текст', 'рисунки_и_подписи',
@@ -31,22 +32,56 @@ def write(path, data):
     Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
 
 
-def libreoffice_source(source, folder):
+LARGE_DOCX = 128 * 1024 * 1024
+
+
+def libreoffice_source(source, folder, check_cancel=None):
     # LibreOffice adds the caption prefix when updating a Word REF with \t.
     # Its rendering copy uses the same cached number Word displays.
+    modified = {}
     with ZipFile(source) as archive:
-        if b"_KdfpRef" not in archive.read(core.MAIN):
+        if b"_KdfpRef" in archive.read(core.MAIN):
+            tree = core.read(archive, core.MAIN)
+            fields = core.xp(tree, ".//w:fldSimple[contains(@w:instr,'REF _KdfpRef')]")
+            for field in fields:
+                for run in list(field):
+                    field.addprevious(run)
+                field.getparent().remove(field)
+            if fields:
+                modified[core.MAIN] = core.serialize(tree)
+
+        if source.stat().st_size >= LARGE_DOCX:
+            # Keep raster proportions and physical size in the rendering copy.
+            for entry in archive.infolist():
+                if not entry.filename.startswith("word/media/") or entry.file_size < 256 * 1024:
+                    continue
+                if Path(entry.filename).suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+                    continue
+                if check_cancel is not None:
+                    check_cancel()
+                try:
+                    with Image.open(io.BytesIO(archive.read(entry))) as image:
+                        if getattr(image, "is_animated", False) or image.getexif().get(274, 1) != 1:
+                            continue
+                        width, height = image.size
+                        if max(width, height) <= 2000:
+                            continue
+                        dpi = image.info.get("dpi", (96, 96))
+                        image.thumbnail((2000, 2000), Image.Resampling.LANCZOS)
+                        options = {"dpi": (dpi[0] * image.width / width, dpi[1] * image.height / height)}
+                        if image.info.get("icc_profile"):
+                            options["icc_profile"] = image.info["icc_profile"]
+                        data = io.BytesIO()
+                        image.save(data, format=image.format, **options)
+                        if data.tell() < entry.file_size:
+                            modified[entry.filename] = data.getvalue()
+                except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+                    continue
+
+        if not modified:
             return source
-        tree = core.read(archive,core.MAIN)
-        fields = core.xp(tree, ".//w:fldSimple[contains(@w:instr,'REF _KdfpRef')]")
-        if not fields:
-            return source
-        for field in fields:
-            for run in list(field):
-                field.addprevious(run)
-            field.getparent().remove(field)
         path = folder / source.name
-        core.write_package(archive,path,{core.MAIN:core.serialize(tree)})
+        core.write_package(archive, path, modified)
         return path
 
 
@@ -54,7 +89,8 @@ def render(soffice, source, output, profile, check_cancel=None):
     output.mkdir(parents=True, exist_ok=True)
     profile.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=profile.parent) as temp:
-        rendering_source = libreoffice_source(source,Path(temp))
+        rendering_source = libreoffice_source(source, Path(temp), check_cancel)
+        timeout = 900 if source.stat().st_size >= LARGE_DOCX else 300
         command = [soffice, '-env:UserInstallation='+profile.resolve().as_uri(),
                    '--headless', '--nologo', '--nodefault', '--nofirststartwizard',
                    '--convert-to', 'pdf:writer_pdf_Export', '--outdir', str(output.resolve()),
@@ -64,13 +100,13 @@ def render(soffice, source, output, profile, check_cancel=None):
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               start_new_session=os.name == "posix") as process:
             try:
-                deadline = time.monotonic() + 300
+                deadline = time.monotonic() + timeout
                 while True:
                     if check_cancel is not None:
                         check_cancel()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise subprocess.TimeoutExpired(command, 300)
+                        raise subprocess.TimeoutExpired(command, timeout)
                     try:
                         _, stderr = process.communicate(timeout=min(0.5, remaining))
                         break

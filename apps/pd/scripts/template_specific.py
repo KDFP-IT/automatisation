@@ -73,6 +73,80 @@ def order_appendix_sheets(check, headings, intended):
                 ", ".join(intended), move_sheets if safe else None)
 
 
+def appendix_renumbering(tree, headings, registry_entries, expected):
+    """Plan a single pass so a changed letter cannot become the next match."""
+    renames = {old: new for (old, _), new in zip(registry_entries, expected) if old != new}
+    by_title = {}
+    for paragraph in headings:
+        text = core.title_text([paragraph])
+        marker = appendix_heading(paragraph)
+        title = text[marker.end():].lstrip(" –—-") if marker else text
+        by_title.setdefault(title.casefold(), []).append((paragraph, marker))
+
+    cover_edits = {}
+    anchors = set()
+    for old, title in registry_entries:
+        if old not in renames:
+            continue
+        candidates = by_title.get(title.casefold(), [])
+        if len(candidates) != 1:
+            return None
+        paragraph, marker = candidates[0]
+        if marker and appendix_key(marker[1]) != old:
+            return None
+        if not marker and core.one(paragraph, "./w:pPr/w:numPr/w:numId[@w:val!='0']") is None:
+            return None
+        cover_edits[paragraph] = (old, marker, renames[old])
+        anchors.update(core.xp(paragraph, ".//w:bookmarkStart/@w:name"))
+
+    # Numeric REF fields depend on the numbering definition of their target.
+    for instruction in core.xp(tree, ".//w:instrText/text()|.//w:fldSimple/@w:instr"):
+        match = re.match(r"\s*REF\s+([^\s]+)", instruction, re.I)
+        if match and match[1] in anchors and re.search(r"\\[nrw]\b", instruction, re.I):
+            return None
+
+    text_edits = []
+    prefixes = []
+    for paragraph in core.xp(tree, ".//w:p"):
+        for container in [paragraph, *core.xp(paragraph, "./w:hyperlink|./w:fldSimple")]:
+            for nodes in core.plain_run_groups(container):
+                text = "".join(node.text or "" for node in nodes)
+                edits = [(m.start("id"), m.end("id"), renames[appendix_key(m["id"])])
+                         for m in APPENDIX_PREFIX.finditer(text)
+                         if appendix_key(m["id"]) in renames]
+                if edits:
+                    text_edits.append((nodes, edits))
+        if paragraph not in cover_edits:
+            continue
+        _, marker, new = cover_edits[paragraph]
+        if marker:
+            first = core.one(paragraph, "./w:r/w:t[normalize-space(.)][1]")
+            if first is None:
+                return None
+            match = APPENDIX_PREFIX.search(first.text or "")
+            if match is None:
+                return None
+            if not any(first in nodes and any(replacement == new for _, _, replacement in edits)
+                       for nodes, edits in text_edits):
+                text_edits.append(([first], [(match.start("id"), match.end("id"), new)]))
+        else:
+            title_text = core.one(paragraph, "./w:r[w:t][1]/w:t[1]")
+            if title_text is None:
+                return None
+            prefixes.append((paragraph, title_text, new))
+
+    def repair():
+        for nodes, edits in text_edits:
+            core.substitute_nodes(nodes, edits)
+        for paragraph, title_text, letter in prefixes:
+            num = core.ET.Element(core.w("numPr"))
+            num.append(core.property_node("numId", "0"))
+            core.set_property(paragraph, "numPr", num)
+            title_text.text = f"Приложение {letter} " + (title_text.text or "")
+
+    return repair
+
+
 def appendices(check, tree, template):
     body = core.one(tree, "./w:body")
     registry_heading = body_heading(body, REGISTER)
@@ -97,9 +171,20 @@ def appendices(check, tree, template):
         return
     expected = appendix_sequence(ids)
     if len(set(ids)) != len(ids) or set(expected) != set(ids):
-        check.issue("Обозначения приложений", REGISTER, ", ".join(ids),
-                    "Однозначно сопоставить документы и обозначения перед перенумерацией")
-        return
+        repair = None
+        if (registry is not None and len(rows) == len(ids) == len(expected)
+                and len(set(ids)) == len(ids) and len(set(expected)) == len(expected)):
+            repair = appendix_renumbering(tree, cover_headings, registry_entries, expected)
+        if repair is None:
+            check.issue("Обозначения приложений", REGISTER, ", ".join(ids),
+                        "Однозначно сопоставить документы и обозначения перед перенумерацией")
+            return
+        check.issue("Обозначения приложений", REGISTER, ", ".join(ids), ", ".join(expected), repair)
+        if check.repair:
+            registry_entries = [(new, title) for new, (_, title) in zip(expected, registry_entries)]
+            ids = expected
+        else:
+            return
     if ids != expected and registry is not None and len(rows) == len(ids):
         # Keep identifiers and their document titles attached to the same rows.
         def order_registry():
