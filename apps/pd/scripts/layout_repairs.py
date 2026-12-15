@@ -62,91 +62,6 @@ def caption_targets(tree, rendered):
     return captions
 
 
-def align_table_numbers(source, word_pdf, libreoffice_pdf, output):
-    """Keep Word's table labels when editor-specific list restarts disagree."""
-    def rendered_numbers(pdf):
-        with pdfplumber.open(pdf) as document:
-            text = " ".join(page.extract_text() or "" for page in document.pages)
-        return norm(text)
-
-    def number_for(text, caption):
-        prefix = norm(core.plain(caption)).lstrip("–-—‒−")
-        if not prefix:
-            return None
-        pattern = r"таблица(\d+(?:\.\d+)*?)[–—‒−-]?" + re.escape(prefix[:55])
-        matches = set(re.findall(pattern, text))
-        return next(iter(matches)) if len(matches) == 1 else None
-
-    with ZipFile(source) as archive:
-        tree = core.read(archive, core.MAIN)
-        numbering = core.read(archive, core.NUMBERING)
-        groups = {}
-        for caption in core.xp(tree, "./w:body/w:p[w:pPr/w:pStyle[@w:val='CtrlAltT']/../w:numPr]"):
-            props = core.one(caption, "./w:pPr/w:numPr")
-            num_id = core.one(props, "./w:numId/@w:val", "")
-            if num_id.isascii() and num_id.isdecimal() and num_id != "0":
-                groups.setdefault(num_id, []).append((caption, props))
-        if not groups:
-            return 0
-        word, libreoffice = rendered_numbers(word_pdf), rendered_numbers(libreoffice_pdf)
-        abstracts = {core.val(elem, "abstractNumId"): elem for elem in numbering.findall(core.w("abstractNum"))}
-        nums = {core.val(elem, "numId"): elem for elem in numbering.findall(core.w("num"))}
-        next_abstract = max(map(int, abstracts), default=-1) + 1
-        next_num = max(map(int, nums), default=0) + 1
-        first_num = next(iter(nums.values()))
-        changed = 0
-        for num_id, captions in groups.items():
-            numbers = [(number_for(word, caption), number_for(libreoffice, caption)) for caption, _ in captions]
-            if any(not a or not b for a, b in numbers) or all(a == b for a, b in numbers):
-                continue
-            num = nums.get(num_id)
-            if num is None:
-                continue
-            abstract = abstracts.get(core.one(num, "./w:abstractNumId/@w:val"))
-            if abstract is None:
-                continue
-            levels = []
-            for _, props in captions:
-                level = core.one(props, "./w:ilvl/@w:val", "0")
-                definition = core.one(num, f"./w:lvlOverride[@w:ilvl='{int(level)}']/w:lvl")
-                if definition is None:
-                    definition = core.one(abstract, f"./w:lvl[@w:ilvl='{int(level)}']")
-                if definition is None or core.one(definition, "./w:numFmt/@w:val") != "decimal":
-                    break
-                levels.append(definition)
-            if len(levels) != len(captions):
-                continue
-            for (_, props), (number, _), definition in zip(captions, numbers, levels):
-                level = deepcopy(definition)
-                level.set(core.w("ilvl"), "0")
-                for tag in ("lvlRestart", "pStyle"):
-                    child = level.find(core.w(tag))
-                    if child is not None:
-                        level.remove(child)
-                prefix, _, index = number.rpartition(".")
-                lvl_text = f"Таблица {prefix}.%1" if prefix else "Таблица %1"
-                core.replace_child(level, "lvlText", core.property_node("lvlText", lvl_text), ("lvlJc","pPr","rPr"))
-                core.replace_child(level, "start", core.property_node("start", index), ("numFmt","suff","lvlText"))
-                abstract_id = str(next_abstract)
-                new_abstract = core.ET.Element(core.w("abstractNum"), {core.w("abstractNumId"): abstract_id})
-                new_abstract.append(level)
-                first_num.addprevious(new_abstract)
-                new_num = core.ET.Element(core.w("num"), {core.w("numId"): str(next_num)})
-                new_num.append(core.property_node("abstractNumId", abstract_id))
-                tail = numbering.find(core.w("numIdMacAtCleanup"))
-                numbering.insert(len(numbering) if tail is None else numbering.index(tail), new_num)
-                core.replace_child(props, "ilvl", core.property_node("ilvl", "0"), ("numId",))
-                core.one(props, "./w:numId").set(core.w("val"), str(next_num))
-                next_abstract += 1
-                next_num += 1
-                changed += 1
-        if changed:
-            core.write_package(archive, output, {
-                core.MAIN: core.serialize(tree), core.NUMBERING: core.serialize(numbering),
-            })
-        return changed
-
-
 def create_plain_references(tree, captions):
     bookmarks = core.xp(tree, ".//w:bookmarkStart")
     used_ids = {core.val(b, "id") for b in bookmarks}
@@ -545,7 +460,7 @@ def has_authored_continuation(table, number):
         core.flat(core.plain(following)), re.I))
 
 
-def split_continuations(source, pdf_path, output, prepare=False, only_labels=None):
+def split_continuations(source, pdf_path, output, prepare=False):
     with pdfplumber.open(pdf_path) as pdf:
         pages = [(norm(page.extract_text() or ""), page.extract_words(),
                   norm(page.crop((max(0, page.width * 0.045),65,135,page.height-75)).extract_text() or ""))
@@ -556,8 +471,6 @@ def split_continuations(source, pdf_path, output, prepare=False, only_labels=Non
         tree = core.read(archive, core.MAIN)
         for title in core.xp(tree, "./w:body/w:p"):
             if core.style(title) != "CtrlAltT":
-                continue
-            if only_labels is not None and core.flat(core.plain(title)) not in only_labels:
                 continue
             table = core.next_table(title)
             if table is None:

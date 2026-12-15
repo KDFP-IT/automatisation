@@ -63,16 +63,6 @@ jobs:
           docker build -f apps/trench/Dockerfile.portal -t kdfp-portal-trench:local apps/trench
           docker build -t kdfp-portal-shell:local -f apps/portal/Dockerfile .
 
-      - name: Restart stack
-        run: |
-          set -euo pipefail
-          cd ~/automatisation/deploy/portal
-          # Auth reads the bind-mounted access matrix only at startup.
-          export PORTAL_ACCESS_REVISION="$(sha256sum access/access.toml | cut -d ' ' -f1)"
-          docker compose -f compose.yaml -f compose.kac-linux.yaml up -d
-          sleep 15
-          docker ps --format '{{.Names}} {{.Status}}' | grep '^portal-'
-
       - name: Deploy configured PD service
         if: ${{ vars.PORTAL_ENABLE_PD == '1' }}
         run: |
@@ -86,6 +76,16 @@ jobs:
             "${compose[@]}" exec -T pd python -c "import http.client; c = http.client.HTTPConnection('127.0.0.1', 8080, timeout=5); c.request('GET', '/pd/api/health'); print(c.getresponse().read().decode())" || true
             exit 1
           fi
+
+      - name: Restart stack
+        run: |
+          set -euo pipefail
+          cd ~/automatisation/deploy/portal
+          # Auth reads the bind-mounted access matrix only at startup.
+          export PORTAL_ACCESS_REVISION="$(sha256sum access/access.toml | cut -d ' ' -f1)"
+          docker compose -f compose.yaml -f compose.kac-linux.yaml up -d
+          sleep 15
+          docker ps --format '{{.Names}} {{.Status}}' | grep '^portal-'
 
       - name: Health gate
         run: |
