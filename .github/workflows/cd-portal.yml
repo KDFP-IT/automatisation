@@ -67,6 +67,8 @@ jobs:
         run: |
           set -euo pipefail
           cd ~/automatisation/deploy/portal
+          # Auth reads the bind-mounted access matrix only at startup.
+          export PORTAL_ACCESS_REVISION="$(sha256sum access/access.toml | cut -d ' ' -f1)"
           docker compose -f compose.yaml -f compose.kac-linux.yaml up -d
           sleep 15
           docker ps --format '{{.Names}} {{.Status}}' | grep '^portal-'
