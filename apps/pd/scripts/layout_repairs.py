@@ -62,6 +62,84 @@ def caption_targets(tree, rendered):
     return captions
 
 
+def fix_restarted_table_numbers(source, pdf_path, output):
+    """Keep automatic chapter table numbering independent of subsection lists."""
+    with pdfplumber.open(pdf_path) as pdf:
+        rendered = "\n".join(norm(page.extract_text() or "") for page in pdf.pages)
+    with ZipFile(source) as archive:
+        tree = core.read(archive, core.MAIN)
+        targets = caption_targets(tree, rendered)
+        chapters = {}
+        for (kind, number), captions in targets.items():
+            chapter, separator, ordinal = number.rpartition(".")
+            if kind == "таблица" and separator and chapter.isdecimal():
+                chapters.setdefault(chapter, []).extend(
+                    (paragraph, literal, int(ordinal)) for paragraph, literal in captions
+                )
+        affected = {
+            chapter: entries for chapter, entries in chapters.items()
+            if len({ordinal for _, _, ordinal in entries}) < len(entries)
+            and not any(literal for _, literal, _ in entries)
+        }
+        if not affected:
+            return 0
+        numbering = core.read(archive, core.NUMBERING)
+        abstracts = {core.val(elem, "abstractNumId"): elem for elem in numbering.findall(core.w("abstractNum"))}
+        nums = {core.val(elem, "numId"): elem for elem in numbering.findall(core.w("num"))}
+        next_abstract = max(map(int, abstracts), default=-1) + 1
+        next_num = max(map(int, nums), default=0) + 1
+        first_num = next(iter(nums.values()), None)
+        if first_num is None:
+            return 0
+
+        positions = {paragraph: i for i, paragraph in enumerate(core.xp(tree, "./w:body/w:p"))}
+        changed = 0
+        for chapter, entries in affected.items():
+            entries.sort(key=lambda entry: positions[entry[0]])
+            if entries[0][2] != 1:
+                continue
+            levels = []
+            for paragraph, _, _ in entries:
+                props = core.one(paragraph, "./w:pPr/w:numPr")
+                num_id = core.one(props, "./w:numId/@w:val") if props is not None else None
+                if num_id not in nums or core.one(props, "./w:ilvl/@w:val") != "7":
+                    break
+                num = nums[num_id]
+                abstract = abstracts.get(core.one(num, "./w:abstractNumId/@w:val"))
+                if abstract is None or core.one(num, "./w:lvlOverride[@w:ilvl='7']/w:lvl") is not None:
+                    break
+                level = core.one(abstract, "./w:lvl[@w:ilvl='7']")
+                if level is None or core.one(level, "./w:lvlText/@w:val") != "Таблица %1.%8":
+                    break
+                levels.append((props, level))
+            if len(levels) != len(entries):
+                continue
+            level = deepcopy(levels[0][1])
+            level.set(core.w("ilvl"), "0")
+            for tag in ("lvlRestart", "pStyle"):
+                child = level.find(core.w(tag))
+                if child is not None:
+                    level.remove(child)
+            level.find(core.w("lvlText")).set(core.w("val"), f"Таблица {chapter}.%1")
+            abstract = core.ET.Element(core.w("abstractNum"), {core.w("abstractNumId"): str(next_abstract)})
+            abstract.append(level)
+            first_num.addprevious(abstract)
+            num = core.ET.Element(core.w("num"), {core.w("numId"): str(next_num)})
+            num.append(core.property_node("abstractNumId", str(next_abstract)))
+            numbering.findall(core.w("num"))[-1].addnext(num)
+            for props, _ in levels:
+                props.find(core.w("ilvl")).set(core.w("val"), "0")
+                props.find(core.w("numId")).set(core.w("val"), str(next_num))
+            next_abstract += 1
+            next_num += 1
+            changed += len(levels)
+        if changed:
+            core.write_package(archive, output, {
+                core.MAIN: core.serialize(tree), core.NUMBERING: core.serialize(numbering),
+            })
+        return changed
+
+
 def create_plain_references(tree, captions):
     bookmarks = core.xp(tree, ".//w:bookmarkStart")
     used_ids = {core.val(b, "id") for b in bookmarks}

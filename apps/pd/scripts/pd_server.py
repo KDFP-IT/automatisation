@@ -290,6 +290,14 @@ def process_check(current, directory):
                                             "При 16 пт название или нижняя строка титула не помещается" if size == 14 else "Кегль исходника",
                                             f"Название объекта оформлено кеглем {size} пт.", "исправлено"))
         checkpoint("references", "Проверка перекрёстных ссылок")
+        table_numbers = work / "table-numbers.docx"
+        fixed_numbers = layout_repairs.fix_restarted_table_numbers(candidate, pdf, table_numbers)
+        if fixed_numbers:
+            candidate = table_numbers
+            pdf = render_candidate(candidate)
+            findings.append(core.Finding("Нумерация таблиц", "Подписи таблиц",
+                                         "Номера сбрасывались внутри раздела",
+                                         f"Восстановлена сквозная нумерация подписей: {fixed_numbers}.", "исправлено"))
         linked = work / "linked.docx"
         references, created, recovered, static = layout_repairs.repair_references(candidate, pdf, linked)
         if references or created:
