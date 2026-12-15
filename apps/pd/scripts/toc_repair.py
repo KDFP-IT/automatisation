@@ -136,7 +136,14 @@ def page_numbers(source, pdf_path, target=None):
 
             matches = matching_pages(key(numbered[1]) + visible) if numbered and visible else []
             if not matches and heading is not None and core.style(heading) == "CtrlAltP":
-                matches = matching_pages(visible, appendix=True)
+                if re.match(r"приложение[а-яёa-z0-9]", visible):
+                    # Prefer the cover heading near the top of the page over
+                    # the same caption repeated inside the appendix register.
+                    matches = [footer for _, is_toc, footer, lines in pages if not is_toc
+                               and any("".join(lines[i:i+length]) == visible
+                                       for i in range(min(3, len(lines))) for length in (1, 2, 3))]
+                if not matches:
+                    matches = matching_pages(visible, appendix=True)
             if not matches:
                 matches = matching_pages(visible)
             if not matches and len(query) >= 12:
