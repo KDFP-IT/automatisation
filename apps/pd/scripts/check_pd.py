@@ -139,6 +139,15 @@ def mapping(old, new, table_style):
         if key in result or val(definition, "type") != "character":
             continue
         linked = one(definition, "./w:link/@w:val")
+        linked_style = old.get(linked)
+        if (linked_style is not None
+                and normalized_style(name(linked_style)) == "приложения (2 ур)"
+                and normalized_style(name(definition)) == "приложения (2 ур) знак"
+                and not xp(definition, "./w:rPr/*[not(self::w:rFonts or self::w:b or self::w:bCs or self::w:sz or self::w:szCs)]")):
+            default_character = by_name.get(("character", "default paragraph font"))
+            if default_character:
+                result[key] = default_character
+                continue
         replacement = new.get(result.get(linked))
         if replacement is None or val(replacement, "type") != "paragraph":
             continue
