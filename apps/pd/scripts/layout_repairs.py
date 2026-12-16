@@ -44,6 +44,21 @@ def titles_and_refs(source, output, sizes=(16, 16)):
                         core.replace_child(props, tag, core.property_node(tag,str(2 * sizes[index])),
                                            ("szCs","highlight","u","lang"))
         for p in core.xp(tree, "./w:body/w:p|./w:body/w:tbl/w:tr[1]/w:tc/w:p"):
+            if core.style(p) == "CtrlAltT":
+                table = core.next_table(p)
+                if table is not None:
+                    rows = table.findall(core.w("tr"))
+                    headers = core.first_header_rows(rows)
+                    if len(headers) >= 5 and len(rows) - len(headers) <= 2:
+                        # A tall rotated header with one result row belongs together.
+                        for row in rows[:-1]:
+                            for cell_p in core.xp(row, "./w:tc/w:p"):
+                                core.set_property(cell_p, "keepNext", core.property_node("keepNext","1"))
+                        following = core.neighbor(table, 1)
+                        while core.empty_p(following):
+                            following = core.neighbor(following, 1)
+                        if following is not None and core.style(following) == "CtrlAltT":
+                            core.set_property(following, "pageBreakBefore", core.property_node("pageBreakBefore","1"))
             if core.is_continuation_title(p):
                 format_continuation(p)
                 if p.getparent().tag == core.w("body") and core.next_table(p) is not None:
@@ -57,7 +72,7 @@ def titles_and_refs(source, output, sizes=(16, 16)):
 
 
 CROSS_REFERENCE = re.compile(
-    r"\b(?P<kind>таблиц(?:ах|ам|ей|[аеуы])|рисун(?:ок|ке|ку|ка|ком))\s+(?P<number>\d+(?:\.\d+)*)(?![\d]|\.\d)",
+    r"\b(?P<kind>таблиц(?:ах|ам|ей|[аеуы])|рисун(?:ок|ке|ку|ка|ком))\s+(?P<number>\d+(?:[.-]\d+)*)(?!\d|[.-]\d)",
     re.I,
 )
 
@@ -70,7 +85,7 @@ def caption_targets(tree, rendered):
         literal = re.match(kind + r"(\d+(?:\.\d+)*)(?=[–—‒−-])", text)
         number = literal[1] if literal else None
         if not number and text:
-            pattern = kind + r"(\d+(?:\.\d+)*?)[–—‒−-]?" + re.escape(text[:40])
+            pattern = kind + r"(\d+(?:[.-]\d+)*?)[–—‒−-]?" + re.escape(text[:40])
             hits = set(re.findall(pattern, rendered))
             if len(hits) == 1:
                 number = hits.pop()
@@ -416,7 +431,7 @@ def verify(pdf_path, names, sizes=(16,16)):
                         for char in line["chars"]
                     ):
                         errors.append(f"Лист {i}: подпись продолжения должна быть слева, курсивом.")
-            if re.search(r"\b(?:таблиц[еуы]|рисунк[еуам])\s+(?:Таблица|Рисунок)\s+\d", page.extract_text() or "", re.I):
+            if re.search(r"\b(?:таблиц[еуы]|рисунк[еуам])[^\S\n]+(?:Таблица|Рисунок)\s+\d", page.extract_text() or "", re.I):
                 errors.append(f"Дублированная подпись в перекрёстной ссылке, лист {i}.")
     return errors
 
@@ -555,18 +570,57 @@ def has_authored_continuation(table, number):
         core.flat(core.plain(following)), re.I))
 
 
+TABLE_NUMBER = r"(?:[а-яёa-z]\.\d+|\d+(?:[.-]\d+)*)"
+
+
 def table_pattern(label, number=None):
     text = norm(label).strip("–-‒—")
     literal = re.match(r"таблица(\d+(?:\.\d+)*)[–—‒−-]", text)
     if literal:
         number = number or literal[1]
         text = text[literal.end():]
-    token = re.escape(number) if number else r"\d+(?:\.\d+)*"
+    token = re.escape(number.casefold()) if number else TABLE_NUMBER
     return rf"таблица({token})[–—‒−-]?" + re.escape(text[:55])
+
+
+def page_grids(page):
+    # Full-width horizontal rules delimit indivisible groups, including vertical merges.
+    lines = [e for e in page.horizontal_edges if 60 < e["top"] < page.height - 52]
+    minimum = max(page.width * .78, max((e["width"] for e in lines), default=0) - 3)
+    edges = sorted({round(e["top"], 1) for e in lines if e["width"] >= minimum})
+    return [v for i,v in enumerate(edges) if not i or v - edges[i-1] > 1]
+
+
+def grid_cut(rows, headers, start, grids, pages):
+    if start+1 >= len(grids) or not grids[start+1] or grids[start+1][0] > 90:
+        return None
+    bounds = grids[start]
+    if len(bounds) < 2 or not grids[start+1]:
+        return None
+    words = pages[start+1][1]
+    top = "".join(norm(x["text"]) for x in words if 60 < x["top"] < 175)
+    keys = [norm(core.plain(p))[:7] for p in core.xp(rows[0], ".//w:p") if len(norm(core.plain(p))) >= 5]
+    if not any(k in top for k in keys):
+        return None
+    # Work backwards from the last grid on the page. A caption separates adjacent tables.
+    first = len(bounds)-1
+    while first and not any(bounds[first-1] < x["top"] < bounds[first] and x["x0"] < 90 and
+                            norm(x["text"]) == "таблица" for x in pages[start][1]):
+        first -= 1
+    safe = [i for i,r in enumerate(rows) if not core.xp(r,"./w:tc/w:tcPr/w:vMerge[not(@w:val='restart')]")]
+    groups = len(bounds)-first-1
+    if groups < 1 or groups >= len(safe):
+        return None
+    if groups > 1 and safe[groups] > len(headers)+1 and safe[groups-1] > len(headers):
+        # Reserve one row at a tight boundary for Word's different wrapping.
+        if bounds[-1] > 720 or safe[groups] - safe[groups-1] > 1:
+            groups -= 1
+    return safe[groups]
 
 
 def split_continuations(source, pdf_path, output, prepare=False):
     with pdfplumber.open(pdf_path) as pdf:
+        grids = [page_grids(page) for page in pdf.pages]
         pages = [(norm(page.extract_text() or ""), page.extract_words(),
                   norm(page.crop((max(0, page.width * 0.045),65,135,page.height-75)).extract_text() or ""))
                  for page in pdf.pages]
@@ -591,7 +645,7 @@ def split_continuations(source, pdf_path, output, prepare=False):
             repeat_full_header = len(headers) - len(numbered_headers) > 4
 
             pattern = table_pattern(core.plain(title))
-            starts = [i for i,(text,_,_) in enumerate(pages) if re.search(pattern,text)]
+            starts = [i for i,(text,_,_) in enumerate(pages) if re.search(pattern,text) and "....." not in text]
             if len(starts) != 1:
                 continue
             start = starts[0]
@@ -605,7 +659,9 @@ def split_continuations(source, pdf_path, output, prepare=False):
             number = re.search(pattern, pages[start][0])
             if not number:
                 continue
-            if has_authored_continuation(table, number[1]):
+            after_title = pages[start][0][number.end():]
+            table_id = number[1].upper()
+            if has_authored_continuation(table, table_id):
                 continue
             ids = {core.flat(core.plain(row.find(core.w("tc")))):i
                    for i,row in enumerate(rows) if i not in headers and row.find(core.w("tc")) is not None}
@@ -633,9 +689,16 @@ def split_continuations(source, pdf_path, output, prepare=False):
                 label = norm(core.plain(cell))[:20]
                 if len(label) >= 14:
                     row_labels.setdefault(label, []).append(index)
-            cuts = []
+            special = "-" in table_id or table_id[0].isalpha()
+            later = core.one(title, "following-sibling::w:p[w:pPr/w:pStyle/@w:val='CtrlAltT'][1]") if special else None
+            if later is not None and core.flat(core.plain(later)) and re.search(table_pattern(core.plain(later)), after_title):
+                continue
+            measured = grid_cut(rows, headers, start, grids, pages) if special else None
+            cuts = [measured] if measured is not None and measured > len(headers) else []
             first_row_on_next_page = False
-            for text, words, left_text in pages[start+1:]:
+            if measured is not None and measured <= len(headers):
+                first_row_on_next_page = True
+            for text, words, left_text in ([] if measured is not None else pages[start+1:]):
                 repeated = bool(anchor and anchor in text)
                 visible = [indices[0] for label, indices in row_labels.items()
                            if len(indices) == 1 and label in text and label not in pages[start][0]
@@ -695,9 +758,15 @@ def split_continuations(source, pdf_path, output, prepare=False):
                 cuts.append(cut)
             if (not cuts and not first_row_on_next_page) or core.xp(table,"./w:tblPr/w:tblpPr"):
                 continue
-            if any(core.xp(rows[i],".//w:bookmarkStart|.//w:bookmarkEnd|.//w:fldChar|.//w:fldSimple|.//w:drawing|.//w:commentReference") for i in headers):
+            copied_headers = headers if repeat_full_header else numbered_headers
+            if any(core.xp(rows[i],".//w:bookmarkStart|.//w:bookmarkEnd|.//w:fldChar|.//w:fldSimple|.//w:drawing|.//w:commentReference") for i in copied_headers):
                 continue
             if prepare:
+                if first_row_on_next_page and not cuts:
+                    core.set_property(title, "pageBreakBefore", core.property_node("pageBreakBefore","1"))
+                    core.set_property(title, "keepNext", core.property_node("keepNext","1"))
+                    labels.append((core.flat(core.plain(title)),table_id,0,anchor))
+                    continue
                 if not add_number_row(table, headers, sample_number_row):
                     continue
                 if not anchor:
@@ -709,7 +778,7 @@ def split_continuations(source, pdf_path, output, prepare=False):
                     core.set_property(title, "keepNext", core.property_node("keepNext", "1"))
                     for row in rows[len(headers):]:
                         core.keep_table_row(row)
-                labels.append((core.flat(core.plain(title)),number[1],0,anchor))
+                labels.append((core.flat(core.plain(title)),table_id,0,anchor))
                 continue
             # Long merged tables can gain pages after the caption is added.
             # Put the caption and numbered header into the repeated block so
@@ -722,7 +791,7 @@ def split_continuations(source, pdf_path, output, prepare=False):
                 core.set_property(title, "pageBreakBefore", core.property_node("pageBreakBefore","1"))
                 core.set_property(title, "keepNext", core.property_node("keepNext","1"))
             continuation_headers = headers if repeat_full_header else numbered_headers
-            repeating = bool(core.xp(table, ".//w:vMerge")) and (len(rows) > 30 or len(cuts) >= 5)
+            repeating = (special and len(rows) > 25) or (bool(core.xp(table, ".//w:vMerge")) and (len(rows) > 30 or len(cuts) >= 5))
             if repeating:
                 cuts = cuts[:1]
             current = table
@@ -731,7 +800,7 @@ def split_continuations(source, pdf_path, output, prepare=False):
                 for prop,value in (("pageBreakBefore","1"),("keepNext","1"),("jc","left")):
                     core.set_property(caption,prop,core.property_node(prop,value))
                 run = core.ET.SubElement(caption,core.w("r"))
-                core.ET.SubElement(run,core.w("t")).text = f"Продолжение таблицы {number[1]}"
+                core.ET.SubElement(run,core.w("t")).text = f"Продолжение таблицы {table_id}"
                 format_continuation(caption)
                 part = core.ET.Element(core.w("tbl"))
                 for prop in ("tblPr","tblGrid"):
@@ -764,7 +833,7 @@ def split_continuations(source, pdf_path, output, prepare=False):
                     current.addnext(caption)
                     caption.addnext(part)
                 current = part
-            labels.append((core.flat(core.plain(title)),number[1],-1 if repeating else len(cuts),anchor))
+            labels.append((core.flat(core.plain(title)),table_id,-1 if repeating else len(cuts),anchor))
         if labels:
             core.write_package(archive, output, {core.MAIN: core.serialize(tree)})
     return labels
@@ -776,7 +845,7 @@ def verify_continuations(pdf_path, records, source=None):
         with ZipFile(source) as archive:
             document = core.read(archive, core.MAIN)
         for paragraph in core.xp(document, "./w:body/w:p|./w:body/w:tbl/w:tr[1]/w:tc/w:p"):
-            match = re.fullmatch(r"продолжение\s+таблицы\s+(\d+(?:\.\d+)*)",
+            match = re.fullmatch(r"продолжение\s+таблицы\s+(" + TABLE_NUMBER + ")",
                                  core.flat(core.plain(paragraph)), re.I)
             if match:
                 total, repeating = existing.get(match[1], (0, False))
@@ -788,7 +857,7 @@ def verify_continuations(pdf_path, records, source=None):
     errors = []
     for label, number, count, anchor in records:
         pattern = table_pattern(label, number)
-        start = next((i for i, page in enumerate(pages) if re.search(pattern,page)), None)
+        start = next((i for i, page in enumerate(pages) if "....." not in page and re.search(pattern,page)), None)
         if start is None:
             errors.append(f"Таблица {number}: заголовок после верстки не найден.")
             continue
@@ -802,7 +871,8 @@ def verify_continuations(pdf_path, records, source=None):
                 if not any(len(tokens) > 1 and tokens == [str(k) for k in range(1,len(tokens)+1)]
                            for tokens in map(str.split, following)):
                     errors.append(f"Таблица {number}: на листе {i+1} отсутствует строка номеров граф.")
-            elif anchor and anchor in pages[i]:
+            elif anchor and anchor in pages[i] and not re.search(r"^\s*таблица\s+" + TABLE_NUMBER,
+                                                                  raw_pages[i], re.I | re.M):
                 errors.append(f"Таблица {number}: на листе {i+1} отсутствует подпись продолжения.")
             else:
                 break
