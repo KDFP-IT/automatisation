@@ -41,6 +41,7 @@ def check_status():
         own = active_check["owner"] == owner
         return {**completion, "active": True, "own": own, "id": active_check["id"] if own else None,
                 "file": active_check["file"] if own else None,
+                "notices": active_check.get("notices", []) if own else [],
                 "stage": active_check["stage"], "step": active_check["step"],
                 "stopping": active_check["cancel"].is_set(),
                 "elapsed": int(time.monotonic() - active_check["started"])}
@@ -225,6 +226,21 @@ def run_check(current, directory):
             active_check = None
 
 
+def live_notices(findings, errors=()):
+    """Provisional results only. Final checks can clear these after repair."""
+    messages = list(errors)
+    for item in findings:
+        if item.status in ("ошибка", "нужно решение", "можно исправить") and item.rule != "Продолжение таблицы":
+            messages.append(f"{item.rule} · {item.where[:90]} — {item.before[:140]}")
+    links = sum(f.rule == "Ссылка" and f.status == "не проверено" for f in findings)
+    tables = sum(f.rule == "Продолжение таблицы" and f.status == "нужно решение" for f in findings)
+    if links:
+        messages.append(f"Ссылок для повторной проверки — {links}.")
+    if tables:
+        messages.append(f"Проверяем переносы в таблицах — {tables}.")
+    return list(dict.fromkeys(messages))[:5]
+
+
 def process_check(current, directory):
     def check_cancel():
         if current["cancel"].is_set():
@@ -235,8 +251,10 @@ def process_check(current, directory):
             check_cancel()
             current["stage"] = stage
             current["step"] = step
+            current["notices"] = live_notices(findings, early_errors)
 
     retained = False
+    findings, early_errors = [], []
     try:
         work = Path(directory.name)
 
@@ -246,6 +264,7 @@ def process_check(current, directory):
         input_path = work / "input.docx"
         checkpoint("template", "Применение шаблона")
         findings, candidate = core.checks(input_path, work, "fix", "before-expertise")
+        checkpoint("template", "Сверка структуры и закладок")
         toc_candidate = work / "toc.docx"
         removed = toc_repair.drop_service_rows(candidate, toc_candidate)
         if removed:
@@ -290,6 +309,10 @@ def process_check(current, directory):
                                             ("Обложка", "Титульный лист")[index],
                                             "При 16 пт название или нижняя строка титула не помещается" if size == 14 else "Кегль исходника",
                                             f"Название объекта оформлено кеглем {size} пт.", "исправлено"))
+        if any(size == 14 for size in sizes):
+            early_errors = [f"Лист {i+1} — название не помещается даже при 14 пт."
+                            for i, size in enumerate(sizes) if size == 14
+                            and layout_repairs.title_overflows(pdf, candidate, i, names[i], size)]
         checkpoint("references", "Проверка перекрёстных ссылок")
         table_numbers = work / "table-numbers.docx"
         fixed_numbers = layout_repairs.fix_restarted_table_numbers(candidate, pdf, table_numbers)
@@ -331,6 +354,10 @@ def process_check(current, directory):
                 findings.append(core.Finding("Продолжение таблицы", label, "Разбивка на нескольких листах",
                                             ("Подпись и номера граф повторяются при переходе. Полная шапка повторяется при наличии более четырёх строк." if count < 0
                                              else f"Добавлены подписи и номера граф: {count}. Полная шапка повторяется при наличии более четырёх строк."), "исправлено"))
+        records = continuations + [(label, number, 0, anchor) for label, number, _, anchor in prepared
+                                   if number not in {record[1] for record in continuations}]
+        initial_errors = layout_repairs.verify_continuations(pdf, records, candidate) if records else []
+        early_errors.extend(initial_errors)
         checkpoint("contents", "Сверка страниц оглавления")
         numbered = work / "numbered.docx"
         changed, unmatched = toc_repair.page_numbers(candidate, pdf, numbered)
@@ -344,15 +371,15 @@ def process_check(current, directory):
         if unmatched:
             findings.append(core.Finding("Номера страниц", "Оглавление", f"Не удалось подтвердить записей: {len(unmatched)}",
                                         "; ".join(unmatched[:4]), "не проверено"))
+        if unmatched:
+            early_errors.append(f"Не подтверждены номера страниц в оглавлении и перечнях — {len(unmatched)}.")
         checkpoint("release", "Проверка итоговой вёрстки")
         result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
         if still_changed:
             result["errors"].append("После обновления оглавления изменилась вёрстка.")
         result["errors"].extend(layout_repairs.verify(pdf, names, sizes))
-        completed = {number for _, number, _, _ in continuations}
-        records = continuations + [(label, number, 0, anchor) for label, number, _, anchor in prepared
-                                   if number not in completed]
-        continuation_errors = layout_repairs.verify_continuations(pdf, records, candidate)
+        continuation_errors = (layout_repairs.verify_continuations(pdf, records, candidate)
+                               if changed and records else initial_errors)
         result["errors"].extend(continuation_errors)
         if not continuation_errors:
             repaired = {label for label, _, _, _ in continuations}

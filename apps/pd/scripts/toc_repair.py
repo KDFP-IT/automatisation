@@ -143,6 +143,11 @@ def page_numbers(source, pdf_path, target=None):
                                 if not appendix or re.fullmatch(r"приложение[а-яёa-z0-9]{1,3}", lines[i]))]
 
             matches = matching_pages(key(numbered[1]) + visible) if numbered and visible else []
+            if heading is not None and core.style(heading) in ("CtrlAltR", "CtrlAltT"):
+                # The caption can be only a list number, or share its text with a heading.
+                full_caption = key(label[:-len(node.text)])
+                if full_caption.startswith(("рисунок", "таблица")):
+                    matches = matching_pages(full_caption)
             if not matches and numbered and len(visible) > 100:
                 # Match the entire numbered heading even when wrapped across many lines.
                 full = key(numbered[1]) + visible

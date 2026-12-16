@@ -178,6 +178,14 @@ const activeStep = computed(() => checks.findIndex(([id]) => id === active.value
                 <div class="mt-2 h-1 overflow-hidden rounded-full bg-accented" aria-hidden="true">
                   <div class="pd-progress h-full w-1/3 rounded-full bg-primary"></div>
                 </div>
+                <div v-if="active?.own && active.notices?.length" role="status"
+                  class="mt-3 rounded-lg border border-warning/30 bg-warning/5 p-3 text-sm">
+                  <p class="font-semibold text-highlighted">Предварительные замечания</p>
+                  <ul class="mt-1 list-disc space-y-1 pl-4 [overflow-wrap:anywhere]">
+                    <li v-for="notice in active.notices" :key="notice">{{ notice }}</li>
+                  </ul>
+                  <p class="mt-2 text-xs text-muted">Обработка продолжается. Исправленные замечания уйдут из итогового списка.</p>
+                </div>
               </div>
               <p v-else-if="stopped" class="text-sm text-muted">Проверка остановлена.</p>
             </div>

@@ -133,6 +133,9 @@ def mapping(old, new, table_style):
                 mapped = by_name.get(("table", "normal table"))
             elif label == "!кдфп_таблица" or re.fullmatch(r"(?:сетка таблицы|текст в таблице)\s*\d*", label):
                 mapped = table_style or by_name.get(("table", "table grid"))
+            elif all(one(s, f"./w:tblPr/w:tblBorders/w:{edge}/@w:val") == "single"
+                     for edge in ("top", "bottom", "left", "right", "insideH", "insideV")):
+                mapped = by_name.get(("table", "table grid"))
         if mapped:
             result[key] = mapped
     for key, definition in old.items():
@@ -1311,7 +1314,7 @@ def performer_info(tree, include_end=False):
             active = True
         if not active:
             continue
-        if title(p).startswith(CERTIFICATE):
+        if title(p).startswith(CERTIFICATE) or (section and style(p) in BODY_HEADS):
             if include_end:
                 section.append(p)
             break
@@ -2143,6 +2146,8 @@ def text_style_fidelity(check, parts, ref):
         text = title(p)
         sid = style(p)
         example = service_examples.get(text)
+        if text == "ВВЕДЕНИЕ" and sid == "Ctrl1" and one(p, "./w:pPr/w:numPr/w:numId/@w:val") not in (None, "0"):
+            example = None  # The introduction may itself be numbered chapter 1.
         if example is None and text.startswith(CERTIFICATE):
             example = next((v for k, v in service_examples.items() if k.startswith(CERTIFICATE)), None)
         if example is not None and sid not in ("13", "22") and sid != "Ctrl0":
@@ -2197,11 +2202,47 @@ def text_style_fidelity(check, parts, ref):
                         f"Ручные переопределения: {len(changes)}", f"Свойства стиля {name(index[sid])} из шаблона", fix)
 
 
-def figure_layout(check, tree):
+def figure_layout(check, tree, numbering, ref):
     body = one(tree,"./w:body")
+    example = one(ref[MAIN], "./w:body/w:p[w:pPr/w:pStyle/@w:val='CtrlAltR']")
+    spacing = one(example, "./w:pPr/w:spacing")
+    marker = one(ref[NUMBERING], "./w:abstractNum/w:lvl[w:pStyle/@w:val='CtrlAltR']/w:rPr")
+    nums = {val(n, "numId"): val(n.find(w("abstractNumId"))) for n in numbering.findall(w("num"))} if numbering is not None else {}
+    levels = {(val(a,"abstractNumId"), val(l,"ilvl")): l
+              for a in numbering.findall(w("abstractNum")) for l in a.findall(w("lvl"))} if nums else {}
     for p in list(body.findall(w("p"))):
-        if style(p) != "CtrlAltR" or not plain(p).strip():
+        if style(p) != "CtrlAltR":
             continue
+        props = one(p, "./w:pPr/w:numPr")
+        if props is not None:
+            level = levels.get((nums.get(val(props.find(w("numId")))), val(props.find(w("ilvl"))) or "0"))
+            if level is not None and (val(level.find(w("lvlText"))) or "").startswith("Рисунок"):
+                old = level.find(w("rPr"))
+                if marker is not None and (old is None or signature(old) != signature(marker)):
+                    def format_marker():
+                        if old is not None:
+                            level.remove(old)
+                        level.append(deepcopy(marker))
+                    check.issue("Номер рисунка", plain(p)[:80], "Собственный шрифт нумерации",
+                                "Шрифт и начертание номера из шаблона", format_marker)
+        if not plain(p).strip() and props is None:
+            continue
+        direct = one(p, "./w:pPr/w:spacing")
+        overrides = xp(p, "./w:r/w:rPr/w:b[@w:val='0' or @w:val='false']|./w:pPr/w:rPr/w:b[@w:val='0']")
+        if overrides or (spacing is not None and (direct is None or signature(direct) != signature(spacing))):
+            def format_caption():
+                for node in overrides:
+                    node.getparent().remove(node)
+                if spacing is not None:
+                    set_property(p, "spacing", spacing)
+            check.issue("Подпись рисунка", plain(p)[:80], "Отличается от образца",
+                        "Полужирная подпись с интервалом по шаблону", format_caption)
+        following = neighbor(p, 1)
+        if (following is not None and following.tag == w("p") and plain(following).strip()
+                and not xp(following, "./w:pPr/w:pageBreakBefore|./w:pPr/w:sectPr")
+                and style(following) not in {"Ctrl0","Ctrl1","CtrlAltP"} and not page_break(p)):
+            check.issue("Интервал после рисунка", plain(p)[:80], "Нет пустой строки",
+                        "Пустой абзац по шаблону", lambda: p.addnext(new_para("CtrlAlt0")))
         drawings = xp(p,"./w:r[w:drawing or w:pict]")
         if drawings:
             safe = all(not xp(run,"./*[not(self::w:rPr or self::w:drawing or self::w:pict)]")
@@ -2718,7 +2759,7 @@ def run_checks(parts, ref, table_style, repair, stage, describe=True):
     formula_layout(check, parts, ref)
     formula_definition_layout(check, parts, ref)
     text_style_fidelity(check, parts, ref)
-    figure_layout(check, parts[MAIN])
+    figure_layout(check, parts[MAIN], parts.get(NUMBERING), ref)
     layout(check, parts[MAIN], styles(parts[STYLES]), styles(ref[STYLES]), ref[MAIN])
     info_layout(check, parts, ref)
     footer_layout(check, parts, ref)
@@ -2830,9 +2871,12 @@ def checks(source, out, mode, stage):
         performer = next(p for p in xp(ref[MAIN], "./w:body/w:p") if title(p) == "СПИСОК ИСПОЛНИТЕЛЕЙ")
         table_style = one(next_table(performer), "./w:tblPr/w:tblStyle/@w:val")
         initial_xml = {n: signature(t) for n,t in parts.items()}
+        from legacy_layout import migrate
+        assets, migration = migrate(parts, ref, src, tmpl, table_style)
         expose_cover_pages(parts[MAIN])
         before = snapshot(parts, stage)
         findings, _ = run_checks(parts, ref, table_style, True, stage)
+        findings[:0] = migration
         fit_page_number_frames(src, parts, findings)
         if mode == "check":
             for item in findings:
@@ -2843,6 +2887,7 @@ def checks(source, out, mode, stage):
             catalog_finding = next(f for f in findings if f.rule == "Каталог стилей")
             raise ValueError(f"Оформление остановлено на проверке стилей. {catalog_finding.before}")
         modified = {n: serialize(t) for n,t in parts.items() if initial_xml.get(n) != signature(t)}
+        modified.update(assets)
         if src.read(STYLES) != ref_bytes:
             modified[STYLES] = ref_bytes
         with tempfile.TemporaryDirectory(dir=out) as folder:
@@ -2866,7 +2911,10 @@ def checks(source, out, mode, stage):
                 if unexpected:
                     raise ValueError("В документе остались ссылки на стили вне шаблона: " + ", ".join(unexpected))
                 verify(before, snapshot(after, stage))
-                if package_stamp(src) != package_stamp(saved):
+                original, actual = package_stamp(src), package_stamp(saved)
+                if (any(saved.read(n) != data for n, data in assets.items())
+                        or {n: v for n, v in original.items() if n not in assets}
+                        != {n: v for n, v in actual.items() if n not in assets}):
                     raise ValueError("Контроль целостности вложений не пройден")
                 remaining, _ = run_checks(after, ref, table_style, False, stage, describe=False)
                 repeat = [(f.rule, f.where) for f in remaining if f.status == "можно исправить"]
