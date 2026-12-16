@@ -29,6 +29,7 @@ export default defineConfig({
             'lucide:folder-up',
             'lucide:info',
             'lucide:loader-circle',
+            'lucide:route',
             'lucide:ruler',
             'lucide:triangle-alert',
             'lucide:upload',

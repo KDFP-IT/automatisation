@@ -36,6 +36,22 @@ services:
     image: ${KAC_IMAGE:-kdfp-portal-kac:1.0.0}
     environment:
       KAC_WORKER_URL: "${KAC_WORKER_URL:-}"
+  transport:
+    image: ${TRANSPORT_IMAGE:-kdfp-portal-transport:local}
+    build:
+      context: ../../apps/transport
+    pull_policy: never
+    restart: unless-stopped
+    init: true
+    networks:
+      default:
+        aliases: [transport.portal.test]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/transport/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
   auth:
     <<: *service
     image: ${AUTH_IMAGE:-kdfp-portal-auth:1.0.0}
