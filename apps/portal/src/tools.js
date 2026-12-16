@@ -15,6 +15,7 @@ export async function loadTools() {
     seen.add(tool.id)
     tools.push({
       id: tool.id,
+      permission: tool.permission || tool.id,
       title: tool.title,
       url: url.href,
       embed: Boolean(tool.embed) && url.origin === location.origin

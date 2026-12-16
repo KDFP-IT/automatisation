@@ -27,7 +27,8 @@ permissions:
 jobs:
   deploy:
     runs-on: [self-hosted, portal]
-    timeout-minutes: 25
+    # A cold build of the transport image includes Chromium.
+    timeout-minutes: 40
     env:
       HOME: /home/nikita_g
     steps:
@@ -52,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           cd ~/automatisation
-          for svc in auth audit kac bookmarks signatures trench shell; do
+          for svc in auth audit kac bookmarks signatures trench shell transport; do
             docker tag "kdfp-portal-$svc:local" "kdfp-portal-$svc:prev" 2>/dev/null || true
           done
           docker build -t kdfp-portal-auth:local -f apps/auth/Dockerfile .
@@ -62,6 +63,17 @@ jobs:
           docker build -t kdfp-portal-signatures:local apps/signatures
           docker build -f apps/trench/Dockerfile.portal -t kdfp-portal-trench:local apps/trench
           docker build -t kdfp-portal-shell:local -f apps/portal/Dockerfile .
+
+      - name: Build and verify transport service
+        run: |
+          set -euo pipefail
+          cd ~/automatisation/deploy/portal
+          compose=(docker compose -f compose.yaml -f compose.kac-linux.yaml)
+          if ! "${compose[@]}" up -d --build --no-deps --wait --wait-timeout 75 transport; then
+            "${compose[@]}" ps -a transport
+            "${compose[@]}" logs --tail 40 transport
+            exit 1
+          fi
 
       - name: Deploy configured PD service
         if: ${{ vars.PORTAL_ENABLE_PD == '1' }}
@@ -95,6 +107,7 @@ jobs:
           test "$(curl -fsS "$BASE/api/health")" = '{"service":"automation-portal","status":"ok"}'
           # gated tools must answer 401 anonymously (nginx auth_request alive)
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/kac/api/health")" = "401"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/transport/health")" = "401"
           # no container may be crash-looping
           if docker ps --format '{{.Names}} {{.Status}}' | grep '^portal-' | grep -i 'restarting\|exited\|dead'; then
             echo "ERROR: portal container unhealthy" >&2
@@ -103,6 +116,6 @@ jobs:
           # trench serves its own health from inside
           docker exec portal-trench-1 python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/trench/api/health', timeout=5)"
 
-      # Rollback (manual): for svc in auth audit kac bookmarks signatures trench shell; do
+      # Rollback (manual): for svc in auth audit kac bookmarks signatures trench shell transport; do
       #   docker tag "kdfp-portal-$svc:prev" "kdfp-portal-$svc:local"
       # done, then compose up -d again in ~/automatisation/deploy/portal.

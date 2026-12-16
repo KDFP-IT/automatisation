@@ -7,6 +7,7 @@ const meta={
  signatures:{icon:'i-lucide-file-signature',description:'Найдите подписи и проверьте список подписантов.',category:'documents'},
  kac:{icon:'i-lucide-folder-cog',description:'Соберите основной документ и коммерческие предложения.',category:'documents'},
  pd:{icon:'i-lucide-file-text',description:'Проверьте и исправьте оформление DOCX по шаблону КДФП.',category:'documents'},
+ transport:{icon:'i-lucide-route',description:'Постройте маршрут поставки и сравните авто и ЖД.',category:'calculations'},
  trench:{icon:'i-lucide-ruler',description:'Трассы, колодцы и объёмы земляных работ.',category:'calculations'}
 }
 const filters=[{label:'Все инструменты',value:'all'},{label:'Документы',value:'documents'},{label:'Расчёты',value:'calculations'}]
@@ -24,6 +25,7 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
 <div :key="category" class="mt-7 grid gap-6 md:grid-cols-2 xl:grid-cols-3">
 <article v-for="tool in cards" :key="tool.id" class="tool-card relative flex min-h-64 flex-col overflow-hidden rounded-xl border border-default bg-default p-6">
 <div aria-hidden="true" class="card-art pointer-events-none" :class="'card-art-'+tool.id">
+  <UIcon v-if="tool.id === 'transport'" name="i-lucide-route" class="absolute right-8 top-1/2 size-28 -translate-y-1/2 text-brand-700/70" />
   <div v-if="tool.id === 'pd'" class="pd-art">
     <div class="pd-art-sheet">
       <span class="pd-art-heading"></span>
@@ -58,6 +60,8 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
 .card-art-signatures { --art-position:100% 0%; }
 .card-art-kac { --art-position:0% 100%; }
 .card-art-trench { --art-position:100% 100%; }
+.card-art-transport { background:linear-gradient(145deg,#f9f1e7,#f3d9bb); }
+.card-art-transport::before { content:none; }
 .card-art-pd { background: linear-gradient(145deg, #f4f5f4 12%, #e5eef8 72%, #d7e5f5); }
 .card-art-pd::before { content:none; }
 .pd-art { position:absolute; width:clamp(170px, 76cqw, 245px); height:174px; top:50%; right:3%; transform:translateY(-50%); }

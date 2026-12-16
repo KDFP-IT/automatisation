@@ -3,5 +3,6 @@
   {"id": "signatures", "title": "Проверка подписантов", "url": "/signatures/", "embed": true},
   {"id": "trench", "title": "Калькулятор траншей", "url": "/trench/", "embed": true},
   {"id": "kac", "title": "Собрать КАЦ", "url": "/kac/", "embed": true},
-  {"id": "pd", "title": "Оформление ПД", "url": "/#/pd", "embed": false}
+  {"id": "pd", "title": "Оформление ПД", "url": "/#/pd", "embed": false},
+  {"id": "transport", "title": "Транспортные схемы КАЦ", "url": "/transport/", "embed": true, "permission": "kac"}
 ]
