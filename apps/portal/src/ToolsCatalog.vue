@@ -7,6 +7,7 @@ const meta={
  signatures:{icon:'i-lucide-file-signature',description:'Найдите подписи и проверьте список подписантов.',category:'documents'},
  kac:{icon:'i-lucide-folder-cog',description:'Соберите основной документ и коммерческие предложения.',category:'documents'},
  pd:{icon:'i-lucide-file-text',description:'Проверьте и исправьте оформление DOCX по шаблону КДФП.',category:'documents'},
+ kp:{icon:'i-lucide-file-spreadsheet',description:'Извлеките материалы из КП и подготовьте таблицу для КАЦ.',category:'documents'},
  transport:{icon:'i-lucide-route',description:'Постройте маршрут поставки и сравните авто и ЖД.',category:'calculations'},
  trench:{icon:'i-lucide-ruler',description:'Трассы, колодцы и объёмы земляных работ.',category:'calculations'}
 }
@@ -54,6 +55,7 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
       </svg>
     </div>
   </div>
+  <div v-if="tool.id === 'kp'" class="kp-art"><div class="kp-document"><b>КП</b><i></i><i></i><i></i></div><div class="kp-sheet"><div class="kp-grid"></div><b>XLSX</b></div></div>
   <div v-if="tool.id === 'pd'" class="pd-art">
     <div class="pd-art-sheet">
       <span class="pd-art-heading"></span>
@@ -88,6 +90,15 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
 .card-art-signatures { --art-position:100% 0%; }
 .card-art-kac { --art-position:0% 100%; }
 .card-art-trench { --art-position:100% 100%; }
+.card-art-kp { background:linear-gradient(145deg,#f3f5f2,#deede1); }
+.card-art-kp::before { content:none; }
+.kp-art {position:absolute; width:clamp(170px,76cqw,245px); height:174px; top:50%; right:5%; transform:translateY(-50%);}
+.kp-document,.kp-sheet {position:absolute; background:#fff; border:1px solid #aebcb1; border-radius:9px; box-shadow:0 10px 24px #00000012;}
+.kp-document {width:112px;height:143px;left:8px;top:3px;transform:rotate(-5deg);padding:16px; color:#843f31;}
+.kp-document i {display:block;height:5px;border-radius:4px;background:#d3d6d5;margin-top:12px;}
+.kp-sheet {width:135px;height:139px;right:4px;bottom:2px;transform:rotate(5deg);padding:12px;color:#36734e;}
+.kp-grid {height:89px;border:1px solid #a4b9ab;background:linear-gradient(#72a985 0 15px,transparent 15px),repeating-linear-gradient(0deg,transparent 0 16px,#c3d6c9 16px 17px),repeating-linear-gradient(90deg,transparent 0 30px,#c3d6c9 30px 31px);}
+.kp-sheet b {display:block;text-align:center;margin-top:5px;}
 .card-art-transport { background:linear-gradient(145deg,#f9f1e7,#f3d9bb); }
 .card-art-transport::before { content:none; }
 .transport-art { position:absolute; width:clamp(180px,80cqw,255px); top:50%; right:5%; transform:translateY(-50%); }
