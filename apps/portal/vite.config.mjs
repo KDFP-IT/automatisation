@@ -14,6 +14,7 @@ export default defineConfig({
       icon: {
         clientBundle: {
           icons: [
+            'lucide:arrow-left',
             'lucide:arrow-right',
             'lucide:bookmark',
             'lucide:circle-check',

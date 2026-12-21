@@ -393,13 +393,7 @@ def prepare_layout(document, titles, single):
     return layout
 
 
-def large_landscape_offer(image):
-    return (image.width > image.height * 1.10
-            and image.width > 425 * 350 / 25.4
-            and image.height > 302 * 350 / 25.4)
-
-
-def render_offers(offers, png_folder, vector_sources=None):
+def render_offers(offers, png_folder):
     png_folder.mkdir()
     orientation_reader = shutil.which("tesseract") if sys.platform == "linux" else None
     rows = []
@@ -419,8 +413,6 @@ def render_offers(offers, png_folder, vector_sources=None):
                             if rotation in (90, 270):
                                 image = image.rotate(-rotation, expand=True)
                         image.convert("RGB").save(target, quality=95, subsampling=0, dpi=(350, 350))
-                        if vector_sources is not None and sys.platform == "linux" and large_landscape_offer(image):
-                            vector_sources[target] = offer
                     rows.append((offer.name, index + 1, target))
         except Exception as error:
             raise ValueError(f"Не удалось подготовить «{offer.name}»: {error}") from error
@@ -740,11 +732,8 @@ def write_document(source, target, titles, sections, single, summary_pages=(), s
                 if linux:
                     with Image.open(png) as image:
                         wide = image.width > image.height * 1.10
-                        # The input JPEG is rendered at 350 dpi. Keep A4 and A3 PDFs
-                        # on the regular template and enlarge larger landscape sheets.
-                        large = large_landscape_offer(image)
-                    page_formats.append((wide, large))
-                    resize_offer_extent(run, page_style, wide, large)
+                    page_formats.append((wide,))
+                    resize_offer_extent(run, page_style, wide)
                 image_part, data = prepare_image(
                     run, section, index, shape_id, offer, page, png,
                     relationships, existing_ids, existing_parts,
@@ -800,7 +789,7 @@ def page_size(section):
     return size, int(size.get(qname("w", "w"))), int(size.get(qname("w", "h")))
 
 
-def resize_offer_extent(run, section, landscape, large):
+def resize_offer_extent(run, section, landscape):
     _, width, height = page_size(section)
     already_oriented = (width > height) == landscape
     if already_oriented and not landscape:
@@ -812,10 +801,6 @@ def resize_offer_extent(run, section, landscape, large):
     cy = int(extent.get("cy")) - shift
     if landscape:
         page_width, page_height = max(width, height), min(width, height)
-        if large:
-            cx += (23811 - page_width) * 635
-            cy += (16838 - page_height) * 635
-            page_width = 23811
         margins = section.find("w:pgMar", NS)
         if margins is not None:
             side_space = sum(int(margins.get(qname("w", side), "0"))
@@ -828,16 +813,13 @@ def resize_offer_extent(run, section, landscape, large):
         size.set("cy", str(cy))
 
 
-def oriented_section(template, landscape, large, *, continuation):
+def oriented_section(template, landscape, *, continuation):
     section = deepcopy(template)
     size, width, height = page_size(section)
     if (width > height) != landscape:
         size.set(qname("w", "w"), str(height))
         size.set(qname("w", "h"), str(width))
         size.set(qname("w", "orient"), "landscape" if landscape else "portrait")
-    if large:
-        for key, value in (("w", "23811"), ("h", "16838"), ("orient", "landscape"), ("code", "8")):
-            size.set(qname("w", key), value)
     if continuation:
         kind = section.find("w:type", NS)
         if kind is None:
@@ -1095,69 +1077,6 @@ def restore_vector_summary(pdf, summary_pdf):
     pdf.with_suffix(".vector.pdf").replace(pdf)
 
 
-def restore_vector_offers(pdf, drawings):
-    from pypdf import PdfReader, PdfWriter, Transformation
-    from pypdf.generic import DecodedStreamObject, DictionaryObject, FloatObject, NameObject
-
-    writer = PdfWriter(clone_from=pdf)
-    for physical, source, number in drawings:
-        page = writer.pages[physical - 1]
-        contents = page.get_contents()
-        objects = page["/Resources"]["/XObject"]
-        # Writer draws the body image with a placement matrix immediately before Do.
-        candidates = [
-            (index, matrix)
-            for index, (args, operator) in enumerate(contents.operations)
-            if index and operator == b"Do" and objects[args[0]].get("/Subtype") == "/Image"
-            for matrix, previous in [contents.operations[index - 1]]
-            if previous == b"cm" and matrix[1] == matrix[2] == 0
-            and matrix[0] > float(page.mediabox.width) / 2
-            and matrix[3] > float(page.mediabox.height) / 2
-        ]
-        if len(candidates) != 1:
-            raise ValueError(f"Не удалось определить область чертежа на странице PDF {physical}.")
-        index, (width, _, _, height, left, bottom) = candidates[0]
-        drawing = PdfReader(source).pages[number - 1]
-        box = drawing.cropbox
-        width, height, left, bottom = map(float, (width, height, left, bottom))
-        placement = Transformation().rotate(-drawing.rotation)
-        lower = placement.apply_on((float(box.left), float(box.bottom)))
-        upper = placement.apply_on((float(box.right), float(box.top)))
-        if abs(upper[0] - lower[0]) < abs(upper[1] - lower[1]):
-            placement = placement.rotate(90)
-            lower = placement.apply_on((float(box.left), float(box.bottom)))
-            upper = placement.apply_on((float(box.right), float(box.top)))
-        drawing_width, drawing_height = (abs(a - b) for a, b in zip(lower, upper))
-        scale = min(width / drawing_width, height / drawing_height)
-        x = left + (width - drawing_width * scale) / 2
-        y = bottom + (height - drawing_height * scale) / 2
-        placement = placement.translate(*(-min(a, b) for a, b in zip(lower, upper))).scale(scale).translate(x, y)
-        # A Form preserves the drawing stream without parsing or rewriting its operators.
-        form = DecodedStreamObject()
-        form.set_data(drawing.get_contents().get_data())
-        form.update({
-            NameObject("/Type"): NameObject("/XObject"),
-            NameObject("/Subtype"): NameObject("/Form"),
-            NameObject("/BBox"): box.clone(writer),
-            NameObject("/Resources"): drawing["/Resources"].clone(writer),
-        })
-        if "/Group" in drawing:
-            form[NameObject("/Group")] = drawing["/Group"].clone(writer)
-        replacement = NameObject(f"/KacDrawing{physical}")
-        local_objects = DictionaryObject(objects)
-        local_objects.pop(contents.operations[index][0][0])
-        local_objects[replacement] = writer._add_object(form.flate_encode())
-        resources = DictionaryObject(page["/Resources"])
-        resources[NameObject("/XObject")] = local_objects
-        page[NameObject("/Resources")] = resources
-        contents.operations[index - 1] = ([FloatObject(value) for value in placement.ctm], b"cm")
-        contents.operations[index] = ([replacement], b"Do")
-        page.replace_contents(contents)
-    with pdf.with_suffix(".drawings.pdf").open("wb") as output:
-        writer.write(output)
-    pdf.with_suffix(".drawings.pdf").replace(pdf)
-
-
 def check_pagination(sections, report):
     pages = [page for page in report if page["section"] in sections]
     expected = [(number, index) for number, rows in sections.items()
@@ -1288,12 +1207,11 @@ def assemble(source, folder, output, *, approve, workbook=None):
         result = work / "result"
         result.mkdir()
         sections = {}
-        vector_sources = {}
         png_root = result / "Картинки"
         png_root.mkdir()
         for section, (_, offers) in source_sections.items():
             png_folder = png_root / f"Раздел {section}"
-            rows = render_offers(offers, png_folder, vector_sources)
+            rows = render_offers(offers, png_folder)
             sections[section] = rows
             print(f"Раздел {section} — {len(offers)} КП, {len(rows)} стр.")
             for offer in offers:
@@ -1311,11 +1229,6 @@ def assemble(source, folder, output, *, approve, workbook=None):
         print("Обновление оглавления и экспорт PDF…")
         pages = check_pagination(sections, export(docx, pdf, work / "pages.json"))
         rows = [row for section_rows in sections.values() for row in section_rows]
-        drawings = [(page["physical"], vector_sources[image], number)
-                    for (_, number, image), page in zip(rows, pages, strict=True)
-                    if image in vector_sources]
-        if drawings:
-            restore_vector_offers(pdf, drawings)
         if summary_pages:
             restore_vector_summary(pdf, work / "summary.pdf")
         with pdfium.PdfDocument(pdf) as exported:

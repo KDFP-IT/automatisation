@@ -25,7 +25,35 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
 <div :key="category" class="mt-7 grid gap-6 md:grid-cols-2 xl:grid-cols-3">
 <article v-for="tool in cards" :key="tool.id" class="tool-card relative flex min-h-64 flex-col overflow-hidden rounded-xl border border-default bg-default p-6">
 <div aria-hidden="true" class="card-art pointer-events-none" :class="'card-art-'+tool.id">
-  <UIcon v-if="tool.id === 'transport'" name="i-lucide-route" class="absolute right-8 top-1/2 size-28 -translate-y-1/2 text-brand-700/70" />
+  <div v-if="tool.id === 'transport'" class="transport-art">
+    <div class="transport-sheet">
+      <svg viewBox="0 0 240 160" role="img" aria-label="Маршрут поставки: автомобильный и железнодорожный участки">
+        <rect x="6" y="6" width="228" height="148" rx="10" fill="#fffdf8" stroke="#c9b797" />
+        <path d="M16 45H224M16 85H224M16 125H224M48 12V148M112 12V148M176 12V148" stroke="#efe3cd" stroke-width="6" />
+        <path d="M32 132 C65 132 77 103 110 96" fill="none" stroke="#c26a2d" stroke-width="3.5" stroke-linecap="round" stroke-dasharray="8 6" />
+        <path d="M110 96 C149 88 175 70 208 34" fill="none" stroke="#8a5a33" stroke-width="3.5" stroke-linecap="round" />
+        <circle cx="32" cy="132" r="8" fill="#ffffff" stroke="#b45a1b" stroke-width="3" />
+        <circle cx="32" cy="132" r="3" fill="#b45a1b" />
+        <circle cx="208" cy="34" r="8" fill="#ffffff" stroke="#8a5a33" stroke-width="3" />
+        <circle cx="208" cy="34" r="3" fill="#8a5a33" />
+        <g>
+          <rect x="58" y="112" width="26" height="13" rx="3" fill="#b45a1b" />
+          <rect x="84" y="117" width="11" height="8" rx="2" fill="#b45a1b" />
+          <circle cx="66" cy="128" r="3.5" fill="#5b4632" />
+          <circle cx="87" cy="128" r="3.5" fill="#5b4632" />
+        </g>
+        <g>
+          <rect x="150" y="52" width="34" height="15" rx="4" fill="#8a5a33" />
+          <path d="M156 59h22M156 63h22" stroke="#fff3e2" stroke-width="2.5" stroke-linecap="round" />
+          <circle cx="159" cy="70" r="3.5" fill="#5b4632" />
+          <circle cx="175" cy="70" r="3.5" fill="#5b4632" />
+        </g>
+        <circle cx="110" cy="96" r="5" fill="#fffdf8" stroke="#8a5a33" stroke-width="2" />
+        <rect x="24" y="18" width="52" height="7" rx="3.5" fill="#d8c6a4" />
+        <rect x="24" y="30" width="36" height="6" rx="3" fill="#e6d7ba" />
+      </svg>
+    </div>
+  </div>
   <div v-if="tool.id === 'pd'" class="pd-art">
     <div class="pd-art-sheet">
       <span class="pd-art-heading"></span>
@@ -62,9 +90,12 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
 .card-art-trench { --art-position:100% 100%; }
 .card-art-transport { background:linear-gradient(145deg,#f9f1e7,#f3d9bb); }
 .card-art-transport::before { content:none; }
+.transport-art { position:absolute; width:clamp(180px,80cqw,255px); top:50%; right:5%; transform:translateY(-50%); }
+.transport-sheet { background:#fffdf8; border:1px solid #c9b797; border-radius:10px; box-shadow:0 10px 24px #00000014; padding:8px; transform:none; }
+.transport-sheet svg { display:block; width:100%; height:auto; }
 .card-art-pd { background: linear-gradient(145deg, #f4f5f4 12%, #e5eef8 72%, #d7e5f5); }
 .card-art-pd::before { content:none; }
-.pd-art { position:absolute; width:clamp(170px, 76cqw, 245px); height:174px; top:50%; right:3%; transform:translateY(-50%); }
+.pd-art { position:absolute; width:clamp(170px, 76cqw, 245px); height:174px; top:50%; right:5%; transform:translateY(-50%); }
 .pd-art-sheet,.pd-art-styles { position:absolute; background:#fff; border:1px solid #748699; box-shadow:0 6px 12px #343b3f18; }
 .pd-art-sheet { inset:2px 18% 0 15%; padding:21px 16px 16px; border-radius:10px; transform:rotate(-8deg); }
 .pd-art-sheet span { display:block; }

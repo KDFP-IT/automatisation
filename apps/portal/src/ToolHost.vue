@@ -6,13 +6,14 @@ import SignaturesCheck from './SignaturesCheck.vue'
 import BookmarksCheck from './BookmarksCheck.vue'
 import ToolsCatalog from './ToolsCatalog.vue'
 import PdPreview from './PdPreview.vue'
+import TransportRoutes from './TransportRoutes.vue'
 
 const props = defineProps({ tools: { type: Array, required: true } })
 
 const route = useRoute()
 const router = useRouter()
 const mounted = ref(new Set())
-const native = { kac: KacAssemble, signatures: SignaturesCheck, bookmarks: BookmarksCheck, pd: PdPreview }
+const native = { kac: KacAssemble, signatures: SignaturesCheck, bookmarks: BookmarksCheck, pd: PdPreview, transport: TransportRoutes }
 
 const active = computed(() =>
   props.tools.find(tool => tool.id === route.params.tool))

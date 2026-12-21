@@ -15,7 +15,7 @@ COPY requirements.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt \
     && playwright install chromium --with-deps
 
-COPY report_builder.py ./
+COPY report_builder.py workbook_routes.py ./
 COPY route_service.py station_finder.py app.py portal.py ./
 COPY assets/ ./assets/
 

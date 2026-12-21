@@ -15,7 +15,7 @@ const form = ref({ login: '', password: '' })
 
 const tools = computed(() => {
   const allowed = new Set(session.value.tools)
-  return catalog.value.filter(tool => allowed.has(tool.permission))
+  return catalog.value.filter(tool => allowed.has(tool.permission || tool.id))
 })
 
 

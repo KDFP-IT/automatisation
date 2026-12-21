@@ -108,6 +108,7 @@ jobs:
           # gated tools must answer 401 anonymously (nginx auth_request alive)
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/kac/api/health")" = "401"
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/transport/health")" = "401"
+          docker exec portal-transport-1 python -c "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8000/transport/health', timeout=5).status == 200"
           # no container may be crash-looping
           if docker ps --format '{{.Names}} {{.Status}}' | grep '^portal-' | grep -i 'restarting\|exited\|dead'; then
             echo "ERROR: portal container unhealthy" >&2
