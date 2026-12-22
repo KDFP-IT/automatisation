@@ -6,7 +6,7 @@ const files = ref([]), status = ref(null), jobId = ref(''), busy = ref(false), e
 const selectedDocument = ref(null)
 const operation = ref(''), pendingMessage = ref(''), dragActive = ref(false), chatError = ref('')
 let timer, poller, disposed = false
-const columns = ['Наименование', 'Единица измерения', 'Стоимость материала', 'НДС', 'ИНН поставщика', 'Дата выставления КП', 'Примечание']
+const columns = ['Наименование', 'Единица измерения', 'Стоимость материала', 'НДС', 'ИНН поставщика', 'КПП поставщика', 'Дата выставления КП', 'Примечание']
 const ready = computed(() => config.value?.configured)
 const totalSize = computed(() => files.value.reduce((sum, f) => sum + f.size, 0))
 const timeLabel = computed(() => `${Math.floor(elapsed.value / 60)} мин ${elapsed.value % 60} с`)

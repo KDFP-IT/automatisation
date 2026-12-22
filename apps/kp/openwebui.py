@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 HOST = 'https://ai.kdfp.ru'
 MAX_PDF = 15 * 1024 * 1024
-HEADERS = ['Наименование', 'Единица измерения', 'Стоимость материала', 'НДС', 'ИНН поставщика', 'Дата выставления КП', 'Примечание']
+HEADERS = ['Наименование', 'Единица измерения', 'Стоимость материала', 'НДС', 'ИНН поставщика', 'КПП поставщика', 'Дата выставления КП', 'Примечание']
 
 class ApiError(Exception):
     pass
@@ -128,7 +128,15 @@ def extract_rows(response):
         try: data = json.loads(candidate)
         except (ValueError,TypeError): continue
         rows = data.get('rows') if isinstance(data,dict) else None
-        if isinstance(rows,list) and rows and all(isinstance(row,list) and len(row)==7 and all(cell is None or isinstance(cell,(str,int,float)) for cell in row) for row in rows):
+        if isinstance(rows,list) and rows and all(isinstance(row,list) and len(row)==len(HEADERS) and all(cell is None or isinstance(cell,(str,int,float)) for cell in row) for row in rows):
+            for row in rows:
+                if row[5] is not None:
+                    kpp = str(row[5]).strip()
+                    if not re.fullmatch(r'[0-9]{4}[0-9A-Z]{2}[0-9]{3}', kpp):
+                        row[5] = None
+                        row[7] = " ".join(filter(None, (str(row[7]) if row[7] else "", "КПП не подтверждён: требуется проверка.")))
+                    else:
+                        row[5] = kpp
             return rows
     return []
 
@@ -452,11 +460,11 @@ def run(data, progress=lambda stage: None):
         'считай КП. Примени выбранный навык и все его правила извлечения и проверок. '
         'В этом API-режиме Excel формирует клиент на основе твоего ответа. '
         'Верни сразу конечные данные в одном сообщении как валидный JSON с ключом rows, '
-        'значение — массив строк, каждая строка имеет ровно семь значений в порядке: '
-        'Наименование, Единица измерения, Стоимость материала, НДС, ИНН поставщика, '
+        'значение — массив строк, каждая строка имеет ровно восемь значений в порядке: '
+        'Наименование, Единица измерения, Стоимость материала, НДС, ИНН поставщика, КПП поставщика, '
         'Дата выставления КП, Примечание. Для отсутствующих полей используй null; '
-        'стоимость и НДС — числа, ИНН — строка, дата — строка dd.mm.yyyy. '
-        'При наличии OCR после удаления сетки используй его для сопоставления строк и столбцов, сверяй с исходным OCR. Сопоставляй текстовый слой с результатами OCR по страницам, особенно маркировки, цены, НДС, ИНН и даты. Англоязычный OCR используй только для сверки латинских обозначений и цифр, русские слова бери из основного OCR. Расхождения указывай в примечании; не угадывай неразборчивые значения. '
+        'стоимость и НДС — числа, ИНН и КПП — строки, дата — строка dd.mm.yyyy. КПП поставщика — ровно 9 знаков (первые четыре и последние три — цифры, пятый и шестой — цифры или заглавные латинские буквы), только если он явно указан в КП и относится к поставщику; при отсутствии, в том числе у ИП, или сомнении оставь null. Не вычисляй КПП из ИНН. Для API используй восемь столбцов, даже если навык описывает прежний формат. '
+        'При наличии OCR после удаления сетки используй его для сопоставления строк и столбцов, сверяй с исходным OCR. Сопоставляй текстовый слой с результатами OCR по страницам, особенно маркировки, цены, НДС, ИНН, КПП и даты. Англоязычный OCR используй только для сверки латинских обозначений и цифр, русские слова бери из основного OCR. Расхождения указывай в примечании; не угадывай неразборчивые значения. '
         'Сверяй увеличенные фрагменты посимвольно, особенно б/6, В/8, О/0, З/3, G/6, D/0, латинские HF и русские НЕ. Не заменяй похожие знаки автоматически. Если варианты противоречат друг другу и символ нельзя подтвердить по изображению, используй [неразборчиво] и укажи варианты в примечании. Повтор OCR не является доказательством. '
         'В примечании сохраняй условия, влияющие на покупку конкретной позиции: минимальный заказ (например, от 1 км), кратность и минимальный объём партии, ограничения поставки и упаковки. Сохраняй другие важные замечания. '
         'Кроме rows верни служебный JSON price_audit: {"basis":"net или gross","total":число или null,"adjustment":число или null,"lines":[{"quantity":число или null,"amount":число или null}]}. '
@@ -532,16 +540,20 @@ def excel(rows):
     from openpyxl.styles import Font
     book=Workbook(); sheet=book.active; sheet.title='Материалы для КАЦ'; sheet.append(HEADERS)
     for row in rows:
-        if not isinstance(row,list) or len(row)!=7: raise ApiError('В ответе должно быть семь столбцов.')
+        if not isinstance(row,list) or len(row)!=len(HEADERS): raise ApiError('В ответе должно быть восемь столбцов.')
         vals=list(row)
         if vals[4] is not None: vals[4] = str(vals[4])
-        if vals[5]:
-            try: vals[5]=datetime.strptime(str(vals[5]),'%d.%m.%Y').date()
+        if vals[5] is not None:
+            kpp = str(vals[5]).strip()
+            vals[5] = kpp if re.fullmatch(r'[0-9]{4}[0-9A-Z]{2}[0-9]{3}', kpp) else None
+        if vals[6]:
+            try: vals[6]=datetime.strptime(str(vals[6]),'%d.%m.%Y').date()
             except ValueError: pass
         sheet.append(vals)
         for cell in sheet[sheet.max_row]:
             if cell.data_type=='f': cell.data_type='s'
-        sheet.cell(sheet.max_row,6).number_format='dd.mm.yyyy'
+        sheet.cell(sheet.max_row,6).number_format='@'
+        sheet.cell(sheet.max_row,7).number_format='dd.mm.yyyy'
     for cell in sheet[1]: cell.font=Font(bold=True)
-    for col,width in zip('ABCDEFG',(55,20,24,12,22,22,55)): sheet.column_dimensions[col].width=width
+    for col,width in zip('ABCDEFGH',(55,20,24,12,22,18,22,55)): sheet.column_dimensions[col].width=width
     sheet.freeze_panes='A2'; buf=BytesIO(); book.save(buf); return buf.getvalue()
