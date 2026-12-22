@@ -212,6 +212,8 @@ async def run_batch(job, shipments, role, signatory):
                 if route.get("mode") == "error" or route.get("distance_km") is None:
                     reason = route.get("rail_error") or route.get("comparison_summary") or "причина не указана"
                     variants, note = [], f"Маршрут не рассчитан ({reason})."
+                    if shipment.note:
+                        note += f" Примечание из Excel: {shipment.note}"
                     results.append((shipment, variants, note))
                     job["warnings"].append(f"Строка {shipment.row}. {note}")
                     job["done"] += 1
@@ -226,7 +228,6 @@ async def run_batch(job, shipments, role, signatory):
                 elif combined:
                     # Свыше 500 км без сравнения: только ЖД-схема, прямой авто не печатаем.
                     variants = [("Комбинированный маршрут", combined)]
-                    note = ""
                 elif route.get("mode") == "auto_only":
                     variants = [("Прямой автомобильный маршрут", direct)]
                 else:
@@ -234,6 +235,8 @@ async def run_batch(job, shipments, role, signatory):
                     # Прямой авто не подменяет несобравшийся ЖД-вариант: строка нерассчитанная.
                     reason = route.get("rail_error") or route.get("comparison_summary") or "причина не указана"
                     variants, note = [], f"Комбинированный маршрут не собран ({reason})."
+                if combined:
+                    note = route.get("station_note", "")
                 for _, legs in variants:
                     if any(leg["km"] <= 0 or not (OUTPUT_DIR / Path(leg["image"]).name).is_file()
                            for leg in legs):
@@ -241,8 +244,10 @@ async def run_batch(job, shipments, role, signatory):
             except Exception:
                 log.exception("Failed transport batch row %s", shipment.row)
                 variants, note = [], "Проверьте адреса и доступность сервиса маршрутов. Схема не рассчитана."
+            if shipment.note:
+                note = " ".join(filter(None, (note, f"Примечание из Excel: {shipment.note}")))
             results.append((shipment, variants, note))
-            if note and (not variants or "не подтверждён" in note):
+            if note:
                 job["warnings"].append(f"Строка {shipment.row}. {note}")
             job["done"] += 1
         if any(variants for _, variants, _ in results):

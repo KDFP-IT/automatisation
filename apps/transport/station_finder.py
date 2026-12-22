@@ -1,18 +1,24 @@
 import asyncio
 import json
 import math
+import os
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
 
 BASE_DIR = Path(__file__).resolve().parent
-STATIONS_FILE = BASE_DIR / "stations_ru.json"
+STATIONS_FILE = Path(os.getenv("TRANSPORT_STATIONS_FILE", str(BASE_DIR / "stations_ru.json")))
 
 # Стартовый справочник проверенных станций (автоматически пополняется через OSM при новых регионах)
 MAX_STATION_DISTANCE_KM = 80.0
 
 STARTER_STATIONS = [
+    # Regional offline coverage; ESR and commercial operations: https://tr4.info/station/205608
+    # Coordinates and operations: https://www.alta.ru/railway/station/20560/
+    {"code": "205608", "name": "Лужки-Орловские", "lat": 52.931679, "lon": 36.095706, "freight": True, "source": "directory"},
+    # ESR: https://tr4.info/station/216000; coordinates and operations: https://www.alta.ru/railway/station/21600/
+    {"code": "216000", "name": "Орёл", "lat": 52.979401, "lon": 36.112363, "freight": True, "source": "directory"},
     # Azov: https://railwayz.info/photolines/station/10123
     {"code": "510806", "name": "Азов", "lat": 47.0985113, "lon": 39.4173838, "freight": True},
     # Kleshchikha: https://online.freicon.ru/info/stations/850204
@@ -86,38 +92,54 @@ def _nominatim_geocode_sync(address: str) -> Optional[tuple[float, float]]:
     return None
 
 
+class StationLookupError(RuntimeError):
+    pass
+
+
 def _overpass_fetch_stations_sync(lat: float, lon: float, radius_m: int = 80000) -> list[dict]:
+    area = f"(around:{radius_m},{lat},{lon})"
     query = (
-        f'[out:json][timeout:15];'
-        f'node["railway"="station"]["esr:user"~"^[0-9]{{6}}$"](around:{radius_m},{lat},{lon});'
-        f'out body;'
+        '[out:json][timeout:20];('
+        + ''.join(f'nwr["railway"~"^(station|yard)$"]["{key}"~"^[0-9]{{6}}$"]{area};'
+                  for key in ('esr:user', 'ref:esr'))
+        + ');out center;'
     )
     data = urllib.parse.urlencode({"data": query}).encode("utf-8")
-    req = urllib.request.Request(
-        "https://overpass-api.de/api/interpreter",
-        data=data,
-        headers={"User-Agent": "kdfp-route-planner/1.0 (transport schemes)",
-                 "Accept": "application/json",
-                 "Content-Type": "application/x-www-form-urlencoded"},
-    )
+    errors = []
+    for endpoint in ("https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter"):
+        req = urllib.request.Request(
+            endpoint, data=data,
+            headers={"User-Agent": "kdfp-route-planner/1.0 (transport schemes)",
+                     "Accept": "application/json",
+                     "Content-Type": "application/x-www-form-urlencoded"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            if payload.get("remark") or not isinstance(payload.get("elements"), list):
+                raise ValueError("неполный ответ справочника")
+            break
+        except (OSError, ValueError) as error:
+            errors.append(str(error))
+    else:
+        raise StationLookupError("Справочник станций OpenStreetMap недоступен: " + "; ".join(errors))
+
     found = []
-    try:
-        with urllib.request.urlopen(req, timeout=18) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-            for el in payload.get("elements", []):
-                tags = el.get("tags", {})
-                code = str(tags.get("esr:user", "")).strip()
-                name = str(tags.get("name", "")).strip()
-                if len(code) == 6 and name and "lat" in el and "lon" in el:
-                    found.append({
-                        "code": code,
-                        "name": name,
-                        "lat": float(el["lat"]),
-                        "lon": float(el["lon"]),
-                        "freight": True,
-                    })
-    except Exception as e:
-        print(f"[StationFinder] Overpass fallback недоступен: {e}")
+    for element in payload["elements"]:
+        tags = element.get("tags", {})
+        code = str(tags.get("esr:user") or tags.get("ref:esr") or "").strip()
+        name = str(tags.get("name", "")).strip()
+        coords = element.get("center", element)
+        # An ESR code alone does not establish that a station accepts freight.
+        freight = (tags.get("freight") == "yes" or tags.get("railway:freight") == "yes"
+                   or tags.get("railway:traffic_mode") in ("freight", "mixed")
+                   or tags.get("station") == "freight")
+        if tags.get("freight") == "no" or tags.get("railway:freight") == "no":
+            freight = False
+        if len(code) == 6 and code.isascii() and code.isdigit() and name and freight:
+            if "lat" in coords and "lon" in coords:
+                found.append({"code": code, "name": name, "lat": float(coords["lat"]),
+                              "lon": float(coords["lon"]), "freight": True, "source": "OSM"})
     return found
 
 
@@ -141,10 +163,10 @@ class StationFinder:
         self._save()
 
     def _save(self) -> None:
-        STATIONS_FILE.write_text(
-            json.dumps(self._stations, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        STATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = STATIONS_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self._stations, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(STATIONS_FILE)
 
     def _find_nearest_in_cache(self, lat: float, lon: float) -> Optional[dict]:
         best = None
@@ -170,26 +192,24 @@ class StationFinder:
     async def geocode_fallback(self, address: str) -> Optional[tuple[float, float]]:
         return await asyncio.to_thread(_nominatim_geocode_sync, address)
 
+    async def regional_candidates(self, lat: float, lon: float, *, limit: int = 3) -> list[dict]:
+        candidates = self.find_candidates(lat, lon, limit=limit)
+        if candidates:
+            return candidates
+        new_stations = await asyncio.to_thread(
+            _overpass_fetch_stations_sync, lat, lon, int(MAX_STATION_DISTANCE_KM * 1000)
+        )
+        existing_codes = {station["code"] for station in self._stations}
+        added = 0
+        for station in new_stations:
+            if station["code"] not in existing_codes:
+                self._stations.append(station)
+                existing_codes.add(station["code"])
+                added += 1
+        if added:
+            self._save()
+        return self.find_candidates(lat, lon, limit=limit)
+
     async def find_nearest_station(self, lat: float, lon: float) -> Optional[dict]:
-        best = self._find_nearest_in_cache(lat, lon)
-        if best and best["distance_to_point_km"] <= 60.0:
-            return best
-
-        # Если рядом в локальном файле нет станции — добираем из OSM и кэшируем в stations_ru.json
-        new_stations = await asyncio.to_thread(_overpass_fetch_stations_sync, lat, lon, int(MAX_STATION_DISTANCE_KM * 1000))
-        if new_stations:
-            existing_codes = {s["code"] for s in self._stations}
-            added = 0
-            for ns in new_stations:
-                if ns["code"] not in existing_codes:
-                    self._stations.append(ns)
-                    existing_codes.add(ns["code"])
-                    added += 1
-            if added:
-                self._save()
-                print(f"[StationFinder] В базу stations_ru.json добавлено новых станций: {added}")
-
-        closest = self._find_nearest_in_cache(lat, lon)
-        if closest and closest["distance_to_point_km"] <= MAX_STATION_DISTANCE_KM:
-            return closest
-        return None
+        candidates = await self.regional_candidates(lat, lon, limit=1)
+        return candidates[0] if candidates else None

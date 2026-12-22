@@ -169,7 +169,7 @@ onUnmounted(() => { disposed = true; finish() })
         <template #header><h2 class="text-xl font-semibold text-highlighted">{{ mode === 'batch' ? 'Требования к Excel' : 'Правила расчёта' }}</h2></template>
         <div v-if="mode === 'batch'" class="space-y-3 text-sm">
           <p>Лист <strong>«Маршруты»</strong>, до 30 строк с адресами.</p>
-          <div class="overflow-hidden rounded-lg border border-default"><table class="w-full text-left"><thead class="bg-muted"><tr><th class="p-3">Столбец</th><th class="p-3">Заполнение</th></tr></thead><tbody class="divide-y divide-default"><tr v-for="(column, i) in ['Адрес отправления', 'Адрес объекта', 'Поставщик', 'Материал']" :key="column"><td class="p-3">{{ column }}</td><td class="p-3 text-muted">{{ i < 2 ? 'Обязательно' : 'По возможности' }}</td></tr></tbody></table></div>
+          <div class="overflow-hidden rounded-lg border border-default"><table class="w-full text-left"><thead class="bg-muted"><tr><th class="p-3">Столбец</th><th class="p-3">Заполнение</th></tr></thead><tbody class="divide-y divide-default"><tr v-for="(column, i) in ['Адрес отправления', 'Адрес объекта', 'Поставщик', 'Материал', 'Примечание']" :key="column"><td class="p-3">{{ column }}</td><td class="p-3 text-muted">{{ i < 2 ? 'Обязательно' : 'По возможности' }}</td></tr></tbody></table></div>
         </div>
         <h3 v-if="mode === 'batch'" class="mt-5 font-semibold">Как выбирается маршрут</h3>
         <div class="mt-2 divide-y divide-default text-sm">
@@ -190,9 +190,16 @@ onUnmounted(() => { disposed = true; finish() })
       <UAlert v-if="route.mode === 'error'" color="error" :description="route.rail_error || 'Маршрут не рассчитан.'" />
       <template v-else>
         <p class="font-semibold">{{ route.recommended_transport }}</p><p class="mt-2 text-sm text-muted">{{ route.comparison_summary }}</p>
-        <div class="mt-5 grid gap-4 md:grid-cols-2">
-          <div v-if="route.image_file" class="overflow-hidden rounded-lg border border-default"><div class="p-4"><h3 class="font-semibold">Автомобильный маршрут</h3><p class="text-sm text-muted">{{ route.distance }} · {{ route.duration }}</p></div><img :src="route.download_url" alt="Карта автомобильного маршрута" class="w-full" loading="lazy"><div class="flex flex-wrap gap-2 p-3"><UButton :to="route.download_url" external download color="neutral" variant="outline" icon="i-lucide-download">Скачать карту</UButton><UButton v-if="route.yandex_url" :to="route.yandex_url" target="_blank" rel="noopener noreferrer" color="neutral" variant="ghost">Яндекс Карты</UButton></div></div>
-          <div v-for="(map, index) in maps" :key="index" class="overflow-hidden rounded-lg border border-default"><div class="p-4"><h3 class="font-semibold">{{ map.title }} · {{ map.km }}</h3><p class="text-sm text-muted">{{ map.address }}</p></div><img :src="map.url" alt="Карта участка" class="w-full" loading="lazy"><div class="p-3"><UButton :to="map.url" external download color="neutral" variant="outline" icon="i-lucide-download">Скачать карту</UButton></div></div>
+        <UAlert v-if="route.station_note" class="mt-3" color="warning" :description="route.station_note" />
+        <div class="mt-5 space-y-6">
+          <section v-if="route.image_file" class="space-y-3">
+            <h3 class="text-lg font-semibold">{{ route.mode === 'rail_priority' ? 'Прямой автомобильный маршрут (для сравнения)' : 'Прямой автомобильный маршрут' }}</h3>
+            <div class="overflow-hidden rounded-lg border border-default"><div class="p-4"><h3 class="font-semibold">Автомобильный маршрут</h3><p class="text-sm text-muted">{{ route.distance }} · {{ route.duration }}</p></div><img :src="route.download_url" alt="Карта автомобильного маршрута" class="w-full" loading="lazy"><div class="flex flex-wrap gap-2 p-3"><UButton :to="route.download_url" external download color="neutral" variant="outline" icon="i-lucide-download">Скачать карту</UButton><UButton v-if="route.yandex_url" :to="route.yandex_url" target="_blank" rel="noopener noreferrer" color="neutral" variant="ghost">Яндекс Карты</UButton></div></div>
+          </section>
+          <section v-if="maps.length" class="space-y-4">
+            <h3 class="text-lg font-semibold">Комбинированный маршрут (авто–ЖД–авто)</h3>
+            <div v-for="(map, index) in maps" :key="index" class="overflow-hidden rounded-lg border border-default"><div class="p-4"><h3 class="font-semibold">Участок {{ index + 1 }} · {{ map.title }} · {{ map.km }}</h3><p class="text-sm text-muted">{{ map.address }}</p></div><img :src="map.url" alt="Карта участка" class="w-full" loading="lazy"><div class="p-3"><UButton :to="map.url" external download color="neutral" variant="outline" icon="i-lucide-download">Скачать карту</UButton></div></div>
+          </section>
         </div>
       </template>
     </UCard>

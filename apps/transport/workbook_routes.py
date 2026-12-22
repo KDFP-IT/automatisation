@@ -15,7 +15,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 
-HEADERS = ("Адрес отправления", "Адрес объекта", "Поставщик", "Материал")
+HEADERS = ("Адрес отправления", "Адрес объекта", "Поставщик", "Материал", "Примечание")
 MAX_UPLOAD = 5 * 1024 * 1024
 MAX_ROWS = 30
 
@@ -27,6 +27,7 @@ class Shipment:
     address_to: str
     supplier: str
     material: str
+    note: str = ""
 
 
 def load_shipments(content: bytes) -> list[Shipment]:
@@ -131,14 +132,17 @@ def approval_report(results, output_dir: Path, role: str, signatory: str) -> str
             rounded_legs = [ceil_km(leg["km"]) for leg in legs]
             summands = " + ".join(km(v) + " км" for v in rounded_legs)
             doc.add_paragraph(f"{chain} – ({summands}). Итого {km(sum(rounded_legs))} км.")
-            if len(variants) > 1:
-                doc.add_paragraph(label)
+            doc.add_paragraph(label)
             if note:
                 doc.add_paragraph(note)
             for index, leg in enumerate(legs):
                 if index:
                     doc.add_page_break()
-                p = doc.add_paragraph(f"{leg['from']} – {leg['to']} – {km(leg['km'])} км")
+                    continued = doc.add_paragraph(f"Транспортная схема №{number} — продолжение")
+                    continued.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    continued.runs[0].bold = True
+                    continued.paragraph_format.keep_with_next = True
+                p = doc.add_paragraph(f"Участок {index + 1} из {len(legs)}: {leg['from']} – {leg['to']} – {km(leg['km'])} км")
                 p.runs[0].bold = True
                 p.alignment = WD_ALIGN_PARAGRAPH.CENTER
                 p.paragraph_format.keep_with_next = True
@@ -155,7 +159,11 @@ def approval_report(results, output_dir: Path, role: str, signatory: str) -> str
                 # Reserve room for the first-page heading and the final approval block.
                 max_height = 15.2
                 if index == 0:
-                    max_height -= 1.2
+                    max_height -= 2.4
+                    if note:
+                        max_height -= 1.0
+                else:
+                    max_height -= 0.6
                 if index == len(legs) - 1:
                     max_height -= 1.5
                 if height_cm > max_height:
