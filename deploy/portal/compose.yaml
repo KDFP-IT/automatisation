@@ -43,6 +43,10 @@ services:
     pull_policy: never
     restart: unless-stopped
     init: true
+    environment:
+      TRANSPORT_STATIONS_FILE: /app/stations/stations_ru.json
+    volumes:
+      - transport-stations:/app/stations
     networks:
       default:
         aliases: [transport.portal.test]
@@ -100,5 +104,6 @@ services:
 volumes:
   pd-work:
   portal-data:
+  transport-stations:
   bookmarks-data:
   audit-data:

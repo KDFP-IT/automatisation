@@ -9,7 +9,7 @@ from typing import Optional
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, TimeoutError as PlaywrightTimeout, async_playwright
 
-from station_finder import StationFinder, extract_coords_from_yandex_url
+from station_finder import StationFinder, StationLookupError, extract_coords_from_yandex_url
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", str(BASE_DIR / "output")))
@@ -612,9 +612,18 @@ class YandexRouteService:
                     c2 = await self.station_finder.geocode_fallback(address_to)
 
                 if c1 and c2:
-                    from_candidates = self.station_finder.find_candidates(c1[0], c1[1], limit=3)
-                    to_candidates = self.station_finder.find_candidates(c2[0], c2[1], limit=3)
                     errors: list[str] = []
+                    candidates = []
+                    for point, label in ((c1, "отправления"), (c2, "назначения")):
+                        try:
+                            stations = await self.station_finder.regional_candidates(*point, limit=3)
+                            if not stations:
+                                errors.append(f"В районе {label} нет подтверждённых грузовых станций в радиусе 80 км")
+                        except StationLookupError as error:
+                            stations = []
+                            errors.append(f"Район {label}: {error}")
+                        candidates.append(stations)
+                    from_candidates, to_candidates = candidates
                     rail_options = []  # (rail_km, st_from, st_to, rail_res)
                     for st_from in from_candidates:
                         for st_to in to_candidates:
@@ -659,6 +668,8 @@ class YandexRouteService:
                         if full_route:
                             result["combined_legs"] = legs
                             result["combined_distance_km"] = total_km
+                            if any(station.get("source") in ("OSM", "directory") for station in (st_from, st_to)):
+                                result["station_note"] = "Грузовые признаки станций получены из справочников; возможность конкретной перевозки требует подтверждения."
                             rail_km = total_km
                         else:
                             rail_km = rail_res["rail_distance_km"]
