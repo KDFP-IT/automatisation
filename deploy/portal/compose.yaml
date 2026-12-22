@@ -60,6 +60,8 @@ services:
     environment:
       OPENWEBUI_API_KEY: ${OPENWEBUI_API_KEY:-}
       OPENWEBUI_SKILL: ${OPENWEBUI_SKILL:--2}
+    dns:
+      - 192.168.30.200
     networks:
       default:
         aliases: [kp.portal.test]
