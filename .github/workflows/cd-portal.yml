@@ -65,6 +65,19 @@ jobs:
           docker build -t kdfp-portal-kp:local apps/kp
           docker build -t kdfp-portal-shell:local -f apps/portal/Dockerfile .
 
+      - name: Back up trench database before applying update
+        run: |
+          set -euo pipefail
+          cd ~/automatisation/deploy/portal
+          compose=(docker compose -f compose.yaml -f compose.kac-linux.yaml -f compose.trench-backup.yaml)
+          # A new installation has no database yet. Existing data must be backed up.
+          if docker volume inspect portal_portal-data >/dev/null 2>&1; then
+            "${compose[@]}" run --rm --no-deps trench-backup python /app/api/portal_backup.py --once
+          elif [ -n "$(docker compose -f compose.yaml -f compose.kac-linux.yaml ps -a -q trench)" ]; then
+            echo 'ERROR: trench container exists but expected data volume is missing' >&2
+            exit 1
+          fi
+
       - name: Build and verify transport service
         run: |
           set -euo pipefail
@@ -96,7 +109,7 @@ jobs:
           cd ~/automatisation/deploy/portal
           # Auth reads the bind-mounted access matrix only at startup.
           export PORTAL_ACCESS_REVISION="$(sha256sum access/access.toml | cut -d ' ' -f1)"
-          docker compose -f compose.yaml -f compose.kac-linux.yaml up -d
+          docker compose -f compose.yaml -f compose.kac-linux.yaml -f compose.trench-backup.yaml up -d
           sleep 15
           docker ps --format '{{.Names}} {{.Status}}' | grep '^portal-'
 
@@ -118,6 +131,7 @@ jobs:
             echo "ERROR: portal container unhealthy" >&2
             exit 1
           fi
+          (cd ~/automatisation/deploy/portal && docker compose -f compose.yaml -f compose.kac-linux.yaml -f compose.trench-backup.yaml up -d --no-deps --wait --wait-timeout 180 trench-backup)
           # trench serves its own health from inside
           docker exec portal-trench-1 python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/trench/api/health', timeout=5)"
 

@@ -1,0 +1,21 @@
+services:
+  trench-backup:
+    image: ${TRENCH_IMAGE:-kdfp-portal-trench:1.0.0}
+    pull_policy: never
+    restart: unless-stopped
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, FOWNER, DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    network_mode: none
+    command: ["python", "/app/api/portal_backup.py"]
+    volumes:
+      - portal-data:/data
+      - ${TRENCH_BACKUP_DIR:-/var/backups/kdfp/trench}:/backups
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib,time; assert any(time.time()-p.stat().st_mtime < 93600 for p in pathlib.Path('/backups').glob('trench-*.sqlite3'))"]
+      interval: 60s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
