@@ -552,6 +552,7 @@ def excel(rows):
         sheet.append(vals)
         for cell in sheet[sheet.max_row]:
             if cell.data_type=='f': cell.data_type='s'
+        sheet.cell(sheet.max_row,6).number_format='@'
         sheet.cell(sheet.max_row,7).number_format='dd.mm.yyyy'
     for cell in sheet[1]: cell.font=Font(bold=True)
     for col,width in zip('ABCDEFGH',(55,20,24,12,22,18,22,55)): sheet.column_dimensions[col].width=width
