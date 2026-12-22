@@ -10,7 +10,7 @@ RUN pip install --no-cache-dir -r requirements-portal.txt \
     && useradd --uid 2000 --gid portal --no-create-home portal \
     && install -d -o 2000 -g 2000 /data
 COPY serve-portal.py ./
-COPY api/app.py ./api/
+COPY api/app.py api/portal_backup.py ./api/
 COPY dist/ ./dist/
 USER 2000:2000
 EXPOSE 8080
