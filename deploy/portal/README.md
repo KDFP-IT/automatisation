@@ -22,7 +22,10 @@ TRENCH_IMAGE=kdfp-portal-trench:local
 KAC_IMAGE=kdfp-portal-kac:local
 AUTH_IMAGE=kdfp-portal-auth:local
 AUDIT_IMAGE=kdfp-portal-audit:local
+KP_IMAGE=kdfp-portal-kp:local
 ```
+
+Для обработки КП добавьте в локальный или серверный `deploy/portal/.env` значение `OPENWEBUI_API_KEY=...` с действующим ключом служебной учётной записи Open WebUI. Ключ доступен только контейнеру КП. Модель автоматически определяется при запуске обработки из единственной доступной этой учётной записи модели. Навык по умолчанию имеет ID `-2` (при необходимости `OPENWEBUI_SKILL=-2`). После изменения ключа пересоздайте контейнер `kp` командой `docker compose -f compose.yaml -f compose.kac-linux.yaml up -d --no-deps kp`.
 
 ```sh
 docker compose -f compose.yaml -f compose.kac-linux.yaml up -d

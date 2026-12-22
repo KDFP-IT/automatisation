@@ -4,5 +4,6 @@
   {"id": "trench", "title": "Калькулятор траншей", "url": "/trench/", "embed": true},
   {"id": "kac", "title": "Собрать КАЦ", "url": "/kac/", "embed": true},
   {"id": "pd", "title": "Оформление ПД", "url": "/#/pd", "embed": false},
-  {"id": "transport", "title": "Транспортные схемы КАЦ", "url": "/transport/", "embed": true, "permission": "kac"}
+  {"id": "transport", "title": "Транспортные схемы КАЦ", "url": "/transport/", "embed": true, "permission": "kac"},
+  {"id": "kp", "title": "Обработка КП", "url": "/#/kp", "embed": false, "permission": "kac"}
 ]

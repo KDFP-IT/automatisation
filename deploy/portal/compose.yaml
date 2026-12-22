@@ -52,6 +52,22 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 3
+  kp:
+    <<: *service
+    image: ${KP_IMAGE:-kdfp-portal-kp:local}
+    build:
+      context: ../../apps/kp
+    environment:
+      OPENWEBUI_API_KEY: ${OPENWEBUI_API_KEY:-}
+      OPENWEBUI_SKILL: ${OPENWEBUI_SKILL:--2}
+    networks:
+      default:
+        aliases: [kp.portal.test]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/kp/api/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
   auth:
     <<: *service
     image: ${AUTH_IMAGE:-kdfp-portal-auth:1.0.0}

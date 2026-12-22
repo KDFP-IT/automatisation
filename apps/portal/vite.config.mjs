@@ -18,6 +18,8 @@ export default defineConfig({
             'lucide:arrow-right',
             'lucide:bookmark',
             'lucide:circle-check',
+            'lucide:circle-alert',
+            'lucide:eye',
             'lucide:download',
             'lucide:file-archive',
             'lucide:file-check',
@@ -52,6 +54,7 @@ export default defineConfig({
       '/signatures': 'http://127.0.0.1:8090',
       '/trench': 'http://127.0.0.1:8090',
       '/kac': 'http://127.0.0.1:8090',
+      '/kp': 'http://127.0.0.1:8090',
       '/portal/tools.json': 'http://127.0.0.1:8090'
     }
   }
