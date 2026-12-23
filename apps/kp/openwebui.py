@@ -1,4 +1,4 @@
-import base64, json, re, secrets, ssl, subprocess, urllib.error, urllib.request
+import hashlib, base64, json, re, secrets, ssl, subprocess, urllib.error, urllib.request
 from contextlib import closing
 from threading import Lock
 from datetime import datetime
@@ -471,6 +471,7 @@ def run(data, progress=lambda stage: None):
         'Выбери единую базу цен для КП (net — без НДС, gross — с НДС) согласно исходнику и существующим правилам. lines строго в порядке rows. Количество, напечатанная сумма позиции и общий итог должны быть извлечены непосредственно из КП на той же базе НДС. Не подменяй напечатанные суммы вычисленными. adjustment — отдельные явно указанные скидки со знаком минус или надбавки, 0 при отсутствии. Неизвестные значения оставь null. '
         'Сверь цену × количество с суммой позиции и сумму всех позиций с общим итогом. При расхождении повторно проверь цифры по оригиналу, особенно ведущие цифры, и отметь оставшиеся сомнения в примечании. '
         'В том же JSON верни routes — массив строк ровно из трёх значений: [адрес отправления, адрес объекта, примечание]. Одна строка на каждую явно указанную отдельную пару адресов доставки в КП, одинаковые пары внутри одного КП не повторяй. Адрес отправления — фактический склад, пункт отгрузки или адрес поставщика при отсутствии склада; укажи в примечании, если место отгрузки не подтверждено и использован адрес поставщика. Адрес объекта — явно указанный адрес доставки, не юридический адрес заказчика. Если указан только город, сохрани город и отметь отсутствие точного адреса. Если адрес не найден, оставь null и объясни в примечании, не подставляй предположения. Верни хотя бы одну строку даже при отсутствии обоих адресов. '
+        'Дополнительно верни approval — массив объектов по фактическим поставщикам: supplier, inn, kpp, legal_address, warehouse_address, note. Все поля строки или null. Юридический адрес и фактический склад различай; не подставляй юридический адрес вместо склада, если склад не указан. ИНН и КПП должны принадлежать поставщику. Указывай только подтвержденные оригиналом данные. Если юридический адрес указан рядом с ИНН/КПП поставщика, извлеки его полностью, включая индекс, улицу, дом, корпус и помещение, не используй адрес покупателя или банка. При отсутствии полного адреса оставь null и поясни. '
         'Не выдумывай данные. Не обещай последующую обработку и не создавай файл самостоятельно. '
         'Если данные прочитать невозможно, верни {"rows": [], "error": "конкретная причина"}.'
     )
@@ -495,6 +496,7 @@ def run(data, progress=lambda stage: None):
     reasons = []
     rows = []
     routes = []
+    approval = []
     price_warnings = []
     for attempt in range(2):
         progress('Считывание моделью' if attempt == 0 else 'Повторная сверка цен')
@@ -514,6 +516,22 @@ def run(data, progress=lambda stage: None):
         responses.append(text)
         reasons.append(choice.get('finish_reason') or 'не указан')
         candidate = extract_rows(text)
+        for block in [text.strip(), *re.findall(r'```(?:json)?\s*([\s\S]*?)```', text, flags=re.I)]:
+            try:
+                payload_data = json.loads(block)
+            except ValueError:
+                continue
+            candidates = payload_data.get('approval', []) if isinstance(payload_data, dict) else []
+            if isinstance(candidates, list):
+                validated = []
+                for item in candidates:
+                    if not isinstance(item, dict):
+                        continue
+                    fields = {k: item.get(k) if isinstance(item.get(k), str) else '' for k in ('supplier','inn','kpp','legal_address','warehouse_address','note')}
+                    if re.fullmatch(r'\d{10}|\d{12}', fields['inn']):
+                        validated.append(fields)
+                if validated:
+                    approval = validated
         candidate_routes = extract_routes(text)
         if candidate_routes:
             routes = candidate_routes
@@ -523,15 +541,15 @@ def run(data, progress=lambda stage: None):
             if not rows or len(candidate) >= len(rows):
                 rows = candidate
                 price_warnings = candidate_warnings
-            if not price_warnings and routes:
+            if not price_warnings and routes and approval:
                 break
         if attempt == 0:
-            followup = ('Перепроверь цены и суммы, адреса по оригиналу, верни полный JSON rows, routes и price_audit. Сохрани все позиции и важные условия. Результат проверки клиента: ' + '\n'.join(price_warnings)) if rows else 'Заверши расчёт сейчас. Верни итоговый JSON с rows, routes и price_audit или конкретной причиной, если исходник невозможно прочитать.'
+            followup = ('Перепроверь цены и суммы, адреса по оригиналу, верни полный JSON rows, routes, approval и price_audit. Сохрани все позиции и важные условия. Результат проверки клиента: ' + '\n'.join(price_warnings)) if rows else 'Заверши расчёт сейчас. Верни итоговый JSON с rows, routes, approval и price_audit или конкретной причиной, если исходник невозможно прочитать.'
             payload['messages'].extend([{'role':'assistant','content':text},
                 {'role':'user','content':followup}])
     if not routes:
         routes = [[None, None, 'Не удалось извлечь адреса из ответа модели. Требуется проверка КП.']]
-    return {'response':'\n\n---\n\n'.join(responses), 'rows':rows, 'routes':routes, 'model':model, 'skill':skill,
+    return {'response':'\n\n---\n\n'.join(responses), 'rows':rows, 'routes':routes, 'approval':approval, 'sha256':hashlib.sha256(content).hexdigest(), 'model':model, 'skill':skill,
             'file_id':file_id, 'diagnostic':diagnostic, 'price_warnings':price_warnings, 'finish_reasons':reasons, 'source_text':source_text[:100000]}
 
 

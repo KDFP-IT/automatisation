@@ -8,6 +8,7 @@ const meta={
  kac:{icon:'i-lucide-folder-cog',description:'Соберите основной документ и коммерческие предложения.',category:'documents'},
  pd:{icon:'i-lucide-file-text',description:'Проверьте и исправьте оформление DOCX по шаблону КДФП.',category:'documents'},
  kp:{icon:'i-lucide-file-spreadsheet',description:'Извлеките материалы из КП и подготовьте таблицу для КАЦ.',category:'documents'},
+ 'supplier-approval':{icon:'i-lucide-file-check',description:'Подготовьте таблицу для заказчика и КП на согласование.',category:'documents'},
  transport:{icon:'i-lucide-route',description:'Постройте маршрут поставки и сравните авто и ЖД.',category:'calculations'},
  trench:{icon:'i-lucide-ruler',description:'Трассы, колодцы и объёмы земляных работ.',category:'calculations'}
 }
@@ -56,6 +57,10 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
     </div>
   </div>
   <div v-if="tool.id === 'kp'" class="kp-art"><div class="kp-document"><b>КП</b><i></i><i></i><i></i></div><div class="kp-sheet"><div class="kp-grid"></div><b>XLSX</b></div></div>
+  <div v-if="tool.id === 'supplier-approval'" class="approval-art">
+    <div class="approval-letter"><div class="approval-letter-heading"></div><div class="approval-letter-lines"></div><div class="approval-letter-grid"></div></div>
+    <div class="approval-stamp"><UIcon name="i-lucide-check-circle-2" class="approval-check"/><span>Согласовано</span><i></i></div>
+  </div>
   <div v-if="tool.id === 'pd'" class="pd-art">
     <div class="pd-art-sheet">
       <span class="pd-art-heading"></span>
@@ -90,6 +95,17 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
 .card-art-signatures { --art-position:100% 0%; }
 .card-art-kac { --art-position:0% 100%; }
 .card-art-trench { --art-position:100% 100%; }
+.card-art-supplier-approval { background:linear-gradient(145deg,#f6f1e9,#efe1ce); }
+.card-art-supplier-approval::before { content:none; }
+.approval-art { position:absolute; width:clamp(170px,76cqw,245px); height:174px; top:50%; right:5%; transform:translateY(-50%); }
+.approval-letter { position:absolute; inset:0 20% 5px 9%; padding:19px 15px; border:1px solid #bca583; border-radius:9px; background:#fffefa; transform:rotate(-7deg); box-shadow:0 9px 22px #59422120; }
+.approval-letter-heading { width:80%; height:9px; border-radius:3px; background:#8b5a35; }
+.approval-letter-lines { height:32px; margin-top:11px; background:repeating-linear-gradient(to bottom,#b8aa99 0 4px,transparent 4px 11px); }
+.approval-letter-grid { height:59px; margin-top:11px; border:1px solid #b6a48e; background:linear-gradient(#e9d8bf 0 12px,transparent 12px),repeating-linear-gradient(0deg,transparent 0 14px,#c3b39f 14px 15px),repeating-linear-gradient(90deg,transparent 0 32px,#c3b39f 32px 33px); }
+.approval-stamp { position:absolute; right:0; bottom:10px; padding:10px 12px; width:126px; background:#fffefa; border:1px solid #bca583; border-radius:9px; color:#37714b; box-shadow:0 8px 18px #59422120; transform:rotate(7deg); text-align:center; }
+.approval-stamp .approval-check { display:block; width:32px; height:32px; margin:0 auto 5px; }
+.approval-stamp span { display:block; font-size:11px; font-weight:700; }
+.approval-stamp i { display:block; border-bottom:1px solid #9db5a1; margin:8px 8px 2px; }
 .card-art-kp { background:linear-gradient(145deg,#f3f5f2,#deede1); }
 .card-art-kp::before { content:none; }
 .kp-art {position:absolute; width:clamp(170px,76cqw,245px); height:174px; top:50%; right:5%; transform:translateY(-50%);}

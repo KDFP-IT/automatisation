@@ -64,6 +64,8 @@ services:
     environment:
       OPENWEBUI_API_KEY: ${OPENWEBUI_API_KEY:-}
       OPENWEBUI_SKILL: ${OPENWEBUI_SKILL:--2}
+    volumes:
+      - kp-approval-data:/approval-data
     dns:
       - 192.168.30.200
     networks:
@@ -71,6 +73,23 @@ services:
         aliases: [kp.portal.test]
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/kp/api/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+  supplier-approval:
+    <<: *service
+    image: ${SUPPLIER_APPROVAL_IMAGE:-kdfp-portal-supplier-approval:local}
+    environment:
+      DADATA_API_KEY: ${DADATA_API_KEY:-}
+    volumes:
+      - supplier-approval-data:/data
+    build:
+      context: ../../apps/supplier-approval
+    networks:
+      default:
+        aliases: [supplier-approval.portal.test]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/supplier-approval/api/health', timeout=3).close()"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -107,3 +126,5 @@ volumes:
   transport-stations:
   bookmarks-data:
   audit-data:
+  kp-approval-data:
+  supplier-approval-data:

@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           cd ~/automatisation
-          for svc in auth audit kac bookmarks signatures trench shell transport kp; do
+          for svc in auth audit kac bookmarks signatures trench shell transport kp supplier-approval; do
             docker tag "kdfp-portal-$svc:local" "kdfp-portal-$svc:prev" 2>/dev/null || true
           done
           docker build -t kdfp-portal-auth:local -f apps/auth/Dockerfile .
@@ -63,6 +63,7 @@ jobs:
           docker build -t kdfp-portal-signatures:local apps/signatures
           docker build -f apps/trench/Dockerfile.portal -t kdfp-portal-trench:local apps/trench
           docker build -t kdfp-portal-kp:local apps/kp
+          docker build -t kdfp-portal-supplier-approval:local apps/supplier-approval
           docker build -t kdfp-portal-shell:local -f apps/portal/Dockerfile .
 
       - name: Back up trench database before applying update
@@ -126,6 +127,9 @@ jobs:
           test "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/kp/api/health")" = "401"
           (cd ~/automatisation/deploy/portal && docker compose -f compose.yaml -f compose.kac-linux.yaml up -d --no-deps --wait --wait-timeout 75 kp)
           docker exec portal-kp-1 python -c "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8000/kp/api/health', timeout=5).status == 200"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/supplier-approval/api/health")" = "401"
+          (cd ~/automatisation/deploy/portal && docker compose -f compose.yaml -f compose.kac-linux.yaml up -d --no-deps --wait --wait-timeout 75 supplier-approval)
+          docker exec portal-supplier-approval-1 python -c "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8000/supplier-approval/api/health', timeout=5).status == 200"
           # no container may be crash-looping
           if docker ps --format '{{.Names}} {{.Status}}' | grep '^portal-' | grep -i 'restarting\|exited\|dead'; then
             echo "ERROR: portal container unhealthy" >&2
@@ -135,6 +139,6 @@ jobs:
           # trench serves its own health from inside
           docker exec portal-trench-1 python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/trench/api/health', timeout=5)"
 
-      # Rollback (manual): for svc in auth audit kac bookmarks signatures trench shell transport kp; do
+      # Rollback (manual): for svc in auth audit kac bookmarks signatures trench shell transport kp supplier-approval; do
       #   docker tag "kdfp-portal-$svc:prev" "kdfp-portal-$svc:local"
       # done, then compose up -d again in ~/automatisation/deploy/portal.
