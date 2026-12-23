@@ -107,7 +107,7 @@ function validateEdge(p,e,res){
   if(!['trench','supports'].includes(section.method))errors.push('Неизвестный способ прокладки.');
   if(!Number.isFinite(section.a)||!Number.isFinite(section.b)||Math.abs(section.a-end)>1e-6||section.b<=section.a||section.b>1+1e-9)errors.push('Отрезки должны покрывать участок без разрывов и пересечений.');end=section.b;
   for(const k of ['width','left','right','topWidth','bedding','protection','casing','casingWall'])if(!Number.isFinite(section[k]))errors.push('Заполните параметры отрезков.');
-  if(section.casing<0||section.casingWall<0||(section.casing&&section.casing-2*section.casingWall<e.diameter))errors.push('Труба не помещается во внутреннем диаметре футляра.');
+  if(section.casing<0||section.casingWall<0||(section.casing&&section.casing-2*section.casingWall<e.diameter-1e-10))errors.push('Труба не помещается во внутреннем диаметре футляра.');
   if(section.method!=='trench')continue;
   if(section.width<=0||section.bedding<0||section.protection<0)errors.push('Проверьте ширину траншеи и толщины засыпки.');
   if(!['angles','top'].includes(section.slopeMode))errors.push('Неизвестный способ задания откосов.');

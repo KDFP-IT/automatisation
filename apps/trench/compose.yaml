@@ -2,7 +2,7 @@ services:
   trench-calculator:
     build:
       context: .
-    image: trench-calculator:7.3.0
+    image: trench-calculator:7.4.0
     depends_on:
       api:
         condition: service_healthy
