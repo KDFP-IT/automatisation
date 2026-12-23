@@ -82,44 +82,52 @@ def region_of(value):
     for towns in NOVOSIBIRSK_ZONES.values():
         if any(re.search(r'(?<!\w)' + re.escape(norm(town)) + r'(?!\w)', value) for town in towns if town!='северный район'):
             return 'новосибирская область'
-    centers={region for region,zones in catalog.items() for z in zones
-             if z.get('center') and norm(z['center']).removeprefix('г ').removeprefix('с ')==value.removeprefix('г ').removeprefix('с ')}
-    return next(iter(centers)) if len(centers)==1 else ''
+    places={region for region,zones in catalog.items() for z in zones
+            if any(re.search(r'(?<!\w)'+re.escape(place)+r'(?!\w)',value) for place in zone_places(z))}
+    return next(iter(places)) if len(places)==1 else ''
 
 
-def locality(warehouse, region, zone):
-    supplier_region = region_of(warehouse)
+def zone_places(zone):
+    if not zone.get('aligned'):
+        return []
+    places=[]
+    for value in [zone.get('center',''),*re.split(r'[,;]',zone.get('area',''))]:
+        value=norm(value)
+        if not value or value.startswith('территория'):
+            continue
+        value=re.sub(r'^(?:г|с|п|д|город|село|деревня|поселок|рабочий поселок|городской округ)\s+','',value)
+        if len(value)>2:
+            places.append(value)
+    return places
+
+
+def warehouse_zone(warehouse, supplier_region):
+    zones=zone_catalog().get(supplier_region,[])
+    if len(zones)==1:
+        return str(zones[0]['number'])
+    address=norm(warehouse)
+    matches=set()
+    for item in zones:
+        places=zone_places(item)
+        if supplier_region=='новосибирская область':
+            places+=NOVOSIBIRSK_ZONES.get(item['number'],[])
+        if any(re.search(r'(?<!\w)'+re.escape(place)+r'(?!\w)',address) for place in places):
+            matches.add(item['number'])
+    return str(next(iter(matches))) if len(matches)==1 else ''
+
+
+def locality(warehouse, region, zone, supplier_region=None, supplier_zone=None):
+    supplier_region=supplier_region or region_of(warehouse)
     if not supplier_region or not region:
         return 'unknown'
-    if supplier_region != region:
+    if supplier_region!=region:
         return 'foreign'
     zones=zone_catalog().get(region,[])
-    if len(zones)==1:
+    if len(zones)==1 or (not zones and region in SINGLE_ZONE):
         return 'local'
-    if not zones and region in SINGLE_ZONE:
-        return 'local'
-    if region == 'новосибирская область' and zone:
-        matches = {i for i,towns in NOVOSIBIRSK_ZONES.items()
-                   if any(re.search(r'(?<!\w)' + re.escape(norm(town)) + r'(?!\w)',norm(warehouse)) for town in towns)}
-        match = re.search(r'\b([1-4])\b', zone)
-        if match and len(matches)==1:
-            return 'local' if int(match.group(1)) in matches else 'foreign'
-    match=re.search(r'\b(\d+)\b',zone)
-    if match and zones:
-        address=norm(warehouse)
-        matches=set()
-        for z in zones:
-            if not z.get('aligned'):
-                continue
-            center=norm(z['center']).removeprefix('г ').removeprefix('с ')
-            # Explicit zone centers are reliable only if they occur in one zone.
-            if center and re.search(r'(?<!\w)'+re.escape(center)+r'(?!\w)',address):
-                matches.add(z['number'])
-            for area in re.findall(r'([А-ЯЁ][а-яёА-ЯЁ-]+(?:\s+[А-ЯЁ][а-яёА-ЯЁ-]+)?\s+(?:район|округ))',z['area']):
-                if re.search(r'(?<!\w)'+re.escape(norm(area))+r'(?!\w)',address):
-                    matches.add(z['number'])
-        if len(matches)==1:
-            return 'local' if int(match.group(1)) in matches else 'foreign'
+    supplier_zone=supplier_zone or warehouse_zone(warehouse,supplier_region)
+    if supplier_zone and zone:
+        return 'local' if supplier_zone==zone else 'foreign'
     return 'unknown'
 
 
@@ -371,21 +379,25 @@ def analyze(data, overrides=None, zone_override='', manifest=None, reference=Non
             legal_address=confirmed_reference_address(known_addresses.get((inn,kpp),set()),warehouse)
         if not warehouse and len(warehouses_found)==1:
             warehouse=next(iter(warehouses_found))
-        key = norm(warehouse)
-        status = locality(warehouse,region,zone)
+        supplier_region=region_of(warehouse)
         source=''
-        if status=='unknown' and warehouse and region and not region_of(warehouse):
+        if warehouse and region and not supplier_region:
             registry_address,registry_note=legal_address_result(inn,kpp)
             hint=region_of(registry_address)
             candidates=settlement_regions(warehouse,hint) if hint else ()
             if {region_of(candidate) for candidate in candidates}=={hint} and hint:
-                status=locality(f'{hint}, {warehouse}',region,zone)
-                if status!='unknown':
-                    source=f'Регион предположен по реквизитам организации и справочнику адресов: {hint}. Расположение склада требует подтверждения.'
-                    if registry_note:
-                        source+=' '+registry_note
-                    if source not in warnings: warnings.append(f'{name}: {source}')
-        status = overrides.get(key,status)
+                supplier_region=hint
+                source=f'Регион предположен по реквизитам организации и справочнику адресов: {hint}. Расположение склада требует подтверждения.'
+                if registry_note:
+                    source+=' '+registry_note
+                if source not in warnings: warnings.append(f'{name}: {source}')
+        supplier_zone=warehouse_zone(warehouse,supplier_region) if supplier_region else ''
+        # Distinguish identically named settlements in different regions, and unresolved locations of different suppliers.
+        address_key=norm(warehouse)
+        key='|'.join((address_key,supplier_region,supplier_zone))
+        if not supplier_region:
+            key+='|'+(inn or norm(name))+'|'+kpp
+        status=overrides.get(key,locality(warehouse,region,zone,supplier_region,supplier_zone))
         if status not in ('local','foreign','unknown'):
             raise ValueError('Некорректный статус склада.')
         reason=''
@@ -394,17 +406,17 @@ def analyze(data, overrides=None, zone_override='', manifest=None, reference=Non
                 reason='В КАЦ отсутствует населённый пункт склада.'
             elif not region:
                 reason='Не удалось определить регион строительства из КАЦ.'
-            elif not region_of(warehouse):
+            elif not supplier_region:
                 reason='По указанному населённому пункту не удалось однозначно определить субъект РФ. Уточните регион или расположение склада.'
             elif not zone:
                 reason='Для региона строительства нужно выбрать ценовую зону.'
             else:
                 reason='Не удалось сопоставить населённый пункт со справочником ценовых зон.'
-        entry=warehouses.setdefault(key,{'key':key,'name':warehouse or 'Склад не указан','status':status,'reason':reason,'source':source,'suppliers':[]})
+        entry=warehouses.setdefault(key,{'key':key,'name':warehouse or 'Склад не указан','status':status,'reason':reason,'source':source,'region':supplier_region,'zone':supplier_zone,'suppliers':[]})
         if name not in entry['suppliers']:
             entry['suppliers'].append(name)
         identity = (inn or norm(name),kpp,key)
-        records[match.group(1)].append({'resource':get('resource'),'section':section,'supplier':name,'inn':inn,'kpp':kpp,'warehouse':warehouse,'legal_address':legal_address,'status':status,'identity':identity,'selected':bool(sheet.cell(row,columns['resource']).font.bold),'row':row})
+        records[match.group(1)].append({'resource':get('resource'),'section':section,'supplier':name,'inn':inn,'kpp':kpp,'warehouse':warehouse,'warehouse_region':supplier_region,'warehouse_zone':supplier_zone,'legal_address':legal_address,'status':status,'identity':identity,'selected':bool(sheet.cell(row,columns['resource']).font.bold),'row':row})
     if not records:
         raise ValueError("Графы найдены, но не обнаружены предложения поставщиков. Проверьте номера позиций (например, 1.1) и заполнение наименований поставщиков.")
     if not region:
