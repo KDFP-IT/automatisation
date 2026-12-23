@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,51 @@ JOBS = {}
 LOCK = Lock()
 POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='kp')
 FILE_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='kp-file')
+APPROVAL_ROOT = Path(os.getenv('KP_APPROVAL_DIR','/approval-data'))
+
+
+def owner_dir(owner):
+    return APPROVAL_ROOT / hashlib.sha256(owner.encode()).hexdigest()
+
+
+def save_approval(job, files):
+    directory=owner_dir(job['owner']) / job['id']
+    records=[]
+    directory.mkdir(parents=True,exist_ok=True)
+    for index,(doc,file) in enumerate(zip(job['documents'],files)):
+        if not doc.get('sha256'):
+            continue
+        data=base64.b64decode(file['pdf'])
+        if hashlib.sha256(data).hexdigest()!=doc['sha256']:
+            continue
+        (directory/f'{index}.pdf').write_bytes(data)
+        records.append({'filename':doc['name'],'sha256':doc['sha256'],'suppliers':doc.get('approval',[]),'index':index})
+    if records:
+        meta={'schema':1,'id':job['id'],'created':time.time(),'documents':records}
+        temp=directory/'manifest.tmp'
+        temp.write_text(json.dumps(meta,ensure_ascii=False),encoding='utf-8')
+        temp.replace(directory/'manifest.json')
+
+
+def approval_package(owner, identifier):
+    if not re.fullmatch(r'[0-9a-f]{32}',identifier):
+        return None
+    directory=owner_dir(owner)/identifier
+    try:
+        return json.loads((directory/'manifest.json').read_text(encoding='utf-8'))
+    except (OSError,ValueError):
+        return None
+
+
+def approval_packages(owner):
+    result=[]
+    for path in owner_dir(owner).glob('*/manifest.json'):
+        package=approval_package(owner,path.parent.name)
+        if package:
+            result.append({'id':package['id'],'created':package['created'],'count':len(package['documents']),
+                           'name':package['documents'][0]['filename']})
+    return sorted(result,key=lambda p:p['created'],reverse=True)
+
 
 
 def key_for(data):
@@ -43,7 +89,7 @@ def reserve(owner, data, files):
         if sum(job['busy'] for job in JOBS.values()) >= 4:
             raise ow.ApiError('Очередь обработки КП заполнена. Повторите позже.')
         identifier = uuid4().hex
-        job = {'owner':owner,'model':'','skill':SKILL,'busy':True,'stage':'Ожидание обработки','done':0,'total':len(files),
+        job = {'id':identifier,'owner':owner,'model':'','skill':SKILL,'busy':True,'stage':'Ожидание обработки','done':0,'total':len(files),
                'rows':[],'sources':[],'warnings':[],'history':[],'raw':'','error':'','revision':0,'updated':now,
                'documents':[{'name':file['name'],'state':'pending','stage':'В очереди','rows':[],'routes':[]} for file in files]}
         JOBS[identifier] = job
@@ -70,6 +116,8 @@ def process_file(job, key, index, file):
     with LOCK:
         document['rows'] = result['rows']
         document['routes'] = result.get('routes', [])
+        document['approval'] = result.get('approval', [])
+        document['sha256'] = result.get('sha256', '')
         document['state'] = 'complete' if result['rows'] else 'failed'
         document['stage'] = 'Готово' if result['rows'] else 'Нет результата'
         job['rows'] = [row for doc in job['documents'] for row in doc['rows']]
@@ -119,6 +167,11 @@ def process(job,key,files):
                 if document['state'] in ('pending', 'processing'):
                     document['state'] = 'failed'
             if job['rows']: job['revision']=1
+            try:
+                save_approval(job,files)
+            except OSError:
+                job['warnings'].append('Не удалось сохранить комплект для согласования. Повторите обработку после восстановления хранилища.')
+
 
 
 def improve(job,key,message,mode='auto'):
@@ -253,6 +306,23 @@ class Handler(BaseHTTPRequestHandler):
         if not self.owner(): return self.reply(401,{'error':'Требуется авторизация.'})
         if path=='/kp/api/config': return self.reply(200,{'configured':bool(SERVER_KEY)})
         if path=='/kp/api/sample': return self.reply(200,(ROOT/'sample.pdf').read_bytes(),'application/pdf','sample.pdf')
+        if path=='/kp/api/approval-packages':
+            return self.reply(200,{'packages':approval_packages(self.owner())})
+        if path.startswith('/kp/api/approval-packages/'):
+            parts=path.strip('/').split('/')
+            package=approval_package(self.owner(),parts[3]) if len(parts)>=4 else None
+            if not package:
+                return self.reply(404,{'error':'Комплект КП недоступен.'})
+            if len(parts)==4:
+                return self.reply(200,package)
+            if len(parts)==6 and parts[4]=='pdf' and parts[5].isdigit():
+                index=int(parts[5])
+                doc=next((d for d in package['documents'] if d['index']==index),None)
+                if doc:
+                    file=owner_dir(self.owner())/package['id']/f'{index}.pdf'
+                    if file.exists():
+                        return self.reply(200,file.read_bytes(),'application/pdf',doc['filename'])
+            return self.reply(404,{'error':'Файл недоступен.'})
         parts=path.strip('/').split('/')
         if len(parts) in (4,5,6) and parts[:3]==['kp','api','jobs']:
             with LOCK:
@@ -269,6 +339,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts)==5 and parts[4]=='archive':
                 if not any(d['rows'] for d in data['documents']): return self.reply(409,{'error':'Нет готовых КП.'})
                 return self.reply(200,document_archive(data['documents']),'application/zip','КП — отдельные таблицы.zip')
+            if len(parts)==5 and parts[4]=='approval':
+                records = [{'filename': d['name'], 'sha256': d.get('sha256',''), 'suppliers': d.get('approval',[])} for d in data['documents'] if d.get('sha256')]
+                return self.reply(200,json.dumps({'schema':1,'documents':records},ensure_ascii=False).encode(),'application/json','КП — поставщики.json')
             if len(parts)==5 and parts[4]=='routes':
                 if data['busy']: return self.reply(409,{'error':'Дождитесь завершения обработки КП.'})
                 routes = [row for document in data['documents'] for row in document.get('routes', [])]
