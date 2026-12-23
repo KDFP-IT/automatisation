@@ -1,6 +1,9 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { loadAuth, loadTools, login, logout } from './tools'
+import HolidayDecor from './HolidayDecor.vue'
+import { useRoute } from 'vue-router'
+const route=useRoute()
 
 
 const session = ref({ mode: 'local', user: null, tools: [] })
@@ -62,7 +65,7 @@ async function signOut() {
 <template>
   <UApp>
     <div class="flex min-h-dvh flex-col">
-      <header class="flex min-h-20 shrink-0 items-center gap-5 border-b border-default bg-default px-6 sm:px-10">
+      <header class="relative flex min-h-20 shrink-0 items-center gap-5 border-b border-default bg-default px-6 sm:px-10">
         <RouterLink to="/" aria-label="КДФП — все инструменты" class="shrink-0"><img src="/brand/kdfp-logo.webp" alt="КДФП Инжиниринг" width="146" height="39"></RouterLink>
         <span class="hidden border-l border-default pl-5 text-lg font-semibold text-highlighted sm:block">Внутренние инструменты КДФП</span>
         <div v-if="session.user" class="ml-auto flex min-w-0 items-center gap-3">
@@ -70,6 +73,7 @@ async function signOut() {
           <span class="max-w-64 truncate text-sm font-semibold" :title="session.user">{{ session.displayName || session.user }}</span>
           <UButton size="sm" variant="ghost" color="neutral" @click="signOut">Выйти</UButton>
         </div>
+        <HolidayDecor v-if="session.user && !route.params.tool" placement="header"/>
       </header>
       <main class="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <RouterView v-if="session.user && tools.length" :tools="tools" />

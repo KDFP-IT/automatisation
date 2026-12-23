@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
+import HolidayDecor from './HolidayDecor.vue'
 const props=defineProps({tools:{type:Array,required:true}})
 const search=ref(''), category=ref('all')
 const meta={
@@ -16,7 +17,8 @@ const filters=[{label:'Все инструменты',value:'all'},{label:'До�
 const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{icon:'i-lucide-files',description:'Откройте инструмент для работы с проектом.',category:'documents'})})).filter(tool=>(category.value==='all'||tool.category===category.value)&&[tool.title,tool.description].join(' ').toLocaleLowerCase('ru').includes(search.value.trim().toLocaleLowerCase('ru'))))
 </script>
 <template>
-<section class="mx-auto w-full max-w-[1520px] px-5 py-9 sm:px-10 sm:py-12">
+<section class="mx-auto w-full max-w-[1520px] px-5 py-9 sm:px-10 sm:py-12 relative">
+<HolidayDecor placement="sides"/>
 <h1 class="text-4xl font-bold tracking-tight text-highlighted">Инструменты</h1>
 <p class="mt-3 text-lg text-muted">Выберите инструмент для работы с проектными документами.</p>
 <UInput v-model="search" aria-label="Найти инструмент" placeholder="Найти инструмент" size="xl" class="mt-8 w-full max-w-4xl" />
@@ -71,8 +73,10 @@ const cards=computed(()=>props.tools.map(tool=>({...tool,...(meta[tool.id]??{ico
   </div>
 </div>
 <UIcon :name="tool.icon" class="relative mb-5 size-10 text-primary" />
+<p v-if="tool.id==='supplier-approval'" class="relative z-[2] mb-1 text-xs font-medium text-muted">Тестовая версия</p>
 <h2 class="relative text-xl font-bold text-highlighted">{{tool.title}}</h2>
 <p class="relative mb-6 mt-2 max-w-sm text-sm leading-relaxed text-muted">{{tool.description}}</p>
+<HolidayDecor placement="card" :tool="tool.id"/>
 <RouterLink :to="'/'+tool.id" :aria-label="'Открыть: '+tool.title" class="tool-link" />
 </article>
 </div>
