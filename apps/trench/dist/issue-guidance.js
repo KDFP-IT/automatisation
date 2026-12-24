@@ -7,6 +7,41 @@ export function issueGuidance(p,v,{wellGeometry,resolveEdge,crossSection}){
  const wp=w=>'wells.'+p.wells.indexOf(w),ep=e=>'edges.'+p.edges.indexOf(e),repair=(label,kind,o,path,tab='geometry',extra={})=>({label,kind,id:o.id,path,tab,...extra}),W=(label,key,tab='geometry')=>repair(label,'well',w,wp(w)+'.'+key,tab),E=(label,key,tab='geometry',extra={})=>repair(label,'edge',e,ep(e)+'.'+key,tab,extra);
  const guide=(title,facts,directions,repairs,extra={})=>({title,facts,directions,repairs,...extra});
  let res;try{if(e)res=resolveEdge(p,e)}catch{}
+ if(v.code==='joint-soil-aligned'){
+  const node=p.wells.find(w=>w.id===v.node);
+  const repairs=v.edgeIds.map((id,k)=>{
+   const edge=p.edges.find(o=>o.id===id);
+   return repair(edge.name,'edge',edge,ep(edge)+'.layers.'+v.boundary+'.'+v.fields[k],'soils');
+  });
+  return guide('Стык '+node.name+' учтён в расчёте',
+   ['В зоне перекрытия отметки низа слоя '+(v.boundary+1)+' расходятся до '+n(v.maxSpread*1000)+' мм.'],
+   ['В узле слои согласованы. В общей выемке приняты средние отметки границ. Проверьте их по геологии, расчёт доступен.'],
+   repairs,{key:'joint-aligned:'+v.edgeIds.join('|'),badPaths:[]});
+ }
+ if(v.code==='joint-soil-conflict'){
+  const members=p.edges.filter(o=>[v.objectId,...(v.related||[])].includes(o.id));
+  const nodes=[e.from.well,e.to.well].filter(id=>members.every(o=>o.from.well===id||o.to.well===id));
+  if(nodes.length===1){
+   const node=p.wells.find(w=>w.id===nodes[0]);
+   const keys=members.map(o=>o.from.well===node.id?'start':'end');
+   const count=Math.max(...members.map(o=>o.layers.length));
+   for(let i=0;i<count;i++){
+    const layers=members.map(o=>o.layers[i]);
+    const typeMismatch=layers.some(l=>l?.soil!==layers[0]?.soil);
+    const depths=layers.map((l,k)=>l?.[keys[k]]);
+    if(!typeMismatch&&(i===count-1||Math.max(...depths)-Math.min(...depths)<=.001+EPS))continue;
+    const facts=members.map((o,k)=>{
+     const layer=layers[k],side=keys[k]==='start'?'начало':'конец';
+     const soil=p.soils.find(s=>s.id===layer?.soil);
+     return o.name+' ('+side+') — '+(layer?soil.name+', низ на глубине '+n(depths[k])+' м':'нет слоя '+(i+1))+'.';
+    });
+    const repairs=members.map((o,k)=>repair(o.name,'edge',o,ep(o)+'.layers.'+Math.min(i,o.layers.length-1)+'.'+(typeMismatch?'soil':keys[k]),'soils'));
+    return guide('Стык '+node.name+' · проверьте слой '+(i+1),facts,
+     [typeMismatch?'Во вкладке «Грунты» сверьте по геологии вид и порядок слоёв на обоих участках.':'Во вкладке «Грунты» откройте «Глубины». Сверьте конец одного участка и начало другого по данным узла и укажите общую глубину границы.'],
+     repairs,{key:'joint-layers:'+members.map(o=>o.id).sort().join('|')+':'+i,badPaths:[]});
+   }
+  }
+ }
  if(['pipe-clash','pipe-self-clash'].includes(v.code)&&v.clash){const c=v.clash;return guide(v.code==='pipe-self-clash'?'Труба пересекает сама себя':'Трубы слишком близко друг к другу',c.edges.map(o=>(p.edges.find(e=>e.id===o.id)?.name||'Труба')+': '+n(o.station)+' м от начала').concat(['Между осями '+n(c.distance)+' м; нужно не меньше '+n(up(c.required))+' м.','Не хватает '+n(c.overlap)+' м в месте пересечения.']),['Разведите трубы в плане или по высоте в этой зоне.','Для изменения высоты откройте отметки трубы. После правки проверьте всю схему.'],c.edges.map(o=>{const edge=p.edges.find(e=>e.id===o.id);return repair('Отметки: '+edge.name,'edge',edge,ep(edge)+'.waypoints','geometry',{station:o.station,end:'from'})}),{key:v.code+':'+c.edges.map(o=>o.id).sort().join('|'),badPaths:[]})}
  if(v.code==='port-openings'&&v.opening){const c=v.opening;w=p.wells.find(w=>w.id===c.well);return guide('Отверстия труб в колодце накладываются',['Между центрами отверстий '+n(c.distance)+' м; сумма радиусов '+n(c.required)+' м.','Перекрытие '+n(c.required-c.distance)+' м.'],['Разведите подключения по высоте или по разным стенам/направлениям. Не уменьшайте диаметр трубы только ради устранения ошибки.'],c.edges.map(id=>{const edge=p.edges.find(e=>e.id===id),ref=edge.from.well===w.id?edge.from:edge.to,index=w.ports.findIndex(port=>port.id===ref.port);return repair('Отметка: '+edge.name,'well',w,wp(w)+'.ports.'+index+'.invert')}),{key:'openings:'+w.id+':'+c.edges.slice().sort().join('|'),badPaths:[]})}
 

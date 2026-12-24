@@ -7,7 +7,47 @@ const EPS=1e-9;
 const quantityKeys=['excavation','pipe','fill','bedding','around','protection','backfill','nativeBackfill','importedBackfill'];
 const empty=p=>({...Object.fromEntries(quantityKeys.map(k=>[k,0])),soils:Object.fromEntries(p.soils.map(s=>[s.id,0])),errors:[]});
 const inside=(z,interval)=>interval&&z>=interval[0]-EPS&&z<interval[1]-EPS;
+// Same 1 mm precision as the layer check at a well. The last depth is
+// the extent of the survey, not an interface between two soils.
+const NODE_TOLERANCE=.001;
+function incidentEnds(part){
+ const result=[];
+ if(part.lo<part.res.points[1].s-EPS)result.push({node:part.e.from.well,field:'start'});
+ if(part.hi>part.res.points.at(-2).s+EPS)result.push({node:part.e.to.well,field:'end'});
+ return result;
+}
+function matchJoint(parts){
+ const ends=parts.map(incidentEnds);
+ const common=ends[0].filter(a=>ends.every(list=>list.some(b=>a.node===b.node)));
+ if(common.length!==1)return null;
+ const node=common[0].node,fields=ends.map(list=>list.find(v=>v.node===node).field);
+ const stacks=parts.map(part=>part.e.layers),base=stacks[0];
+ if(stacks.some(layers=>layers.length!==base.length||layers.some((l,i)=>l.soil!==base[i].soil)))return null;
+ for(let i=0;i<base.length-1;i++){
+  const depths=stacks.map((layers,k)=>layers[i][fields[k]]);
+  if(Math.max(...depths)-Math.min(...depths)>NODE_TOLERANCE+EPS)return null;
+ }
+ return {node,fields};
+}
+
+// Only the common vertical slice is shared. Split it exactly at the
+// mean absolute contact elevations, preserving the whole slice volume.
+function apportionJoint(target,active,low,high,area){
+ let top=high,maxSpread=0,boundary=0;
+ const layers=active[0].soils;
+ for(let i=0;i<layers.length-1&&top>low;i++){
+  const levels=active.map(c=>c.soils[i].range[0]);
+  const min=Math.min(...levels),max=Math.max(...levels);
+  if(max>low&&min<high&&max-min>maxSpread){maxSpread=max-min;boundary=i}
+  const bottom=Math.max(low,Math.min(top,levels.reduce((a,b)=>a+b,0)/levels.length));
+  target.soils[layers[i].soil]+=(top-bottom)*area;
+  top=bottom;
+ }
+ if(top>low)target.soils[layers.at(-1).soil]+=(top-low)*area;
+ return {maxSpread,boundary};
+}
 export function integrateJointTrenches(p,members,geometry,{jointStep=.1,jointCrossSamples=128,step,crossSamples,preview=false}={}){
+ const matches=new Map(),aligned=new Map();
  const {resolveEdge,crossSection,wellGeometry,pitInterval}=geometry,parts=[],rows=Object.fromEntries(members.map(e=>[e.id,empty(p)])),joints=new Map(),conflicts=new Map(),backfillConflicts=new Map();
  const pits=p.wells.filter(w=>w.kind!=='endpoint').map(w=>{const g=wellGeometry(w,p);return {w,g,polygons:[rectangleVertices(w,g.topW,g.topL,g.rotation),rectangleVertices(w,g.width,g.length,g.rotation)]}});
  for(const e of [...members].sort((a,b)=>a.id.localeCompare(b.id))){const res=resolveEdge(p,e),bounds=[...new Set([0,res.length,...res.points.map(v=>v.s),...e.sections.flatMap(v=>[v.a*res.length,v.b*res.length])])].sort((a,b)=>a-b);
@@ -41,13 +81,25 @@ export function integrateJointTrenches(p,members,geometry,{jointStep=.1,jointCro
      const category=active.some(v=>inside(z,v.pipe))?'pipe':active.some(v=>inside(z,v.bed))?'bedding':active.some(v=>inside(z,v.around))?'around':active.some(v=>inside(z,v.protection))?'protection':'backfill';target[category]+=volume;
      if(category==='backfill'){const specs=[...new Set(active.map(v=>backfillSource(v.part.e)+':'+backfillName(v.part.e)))];target[backfillSource(active[0].part.e)==='imported'?'importedBackfill':'nativeBackfill']+=volume;if(specs.length>1&&!backfillConflicts.has(key))backfillConflicts.set(key,{edgeIds:ids,location:[x,y,z]})}
 
-     const soilValues=active.map(v=>({id:v.soils.find(s=>inside(z,s.range))?.soil,edge:v.part.e.id})),soil=soilValues[0]?.id;
+     const soilIds=[...new Set(active.map(v=>v.soils.find(s=>inside(z,s.range))?.soil))];
+     if(soilIds.length>1&&ids.length===active.length&&!soilIds.includes(undefined)){
+      const signature=active.map(c=>c.part.rank).join('|');
+      if(!matches.has(signature))matches.set(signature,matchJoint(active.map(c=>c.part)));
+      const match=matches.get(signature);
+      if(match){
+       const spread=apportionJoint(target,active,low,high,ds*dx);
+       if(!aligned.has(key)||spread.maxSpread>aligned.get(key).maxSpread)
+        aligned.set(key,{...match,...spread,edgeIds:ids,location:[x,y,z]});
+       continue;
+      }
+     }
+     const soil=soilIds[0];
      if(soil!==undefined&&Object.hasOwn(target.soils,soil))target.soils[soil]+=volume;
-     const soilIds=[...new Set(soilValues.map(v=>v.id))];if(soilIds.length>1){const conflictKey=ids.join('|')+':'+[...soilIds].sort().join('|');if(!conflicts.has(conflictKey))conflicts.set(conflictKey,{edgeIds:ids,soilIds,location:[x,y,z],volume:0});conflicts.get(conflictKey).volume+=volume}
+     if(soilIds.length>1){const conflictKey=ids.join('|')+':'+[...soilIds].sort().join('|');if(!conflicts.has(conflictKey))conflicts.set(conflictKey,{edgeIds:ids,soilIds,location:[x,y,z],volume:0});conflicts.get(conflictKey).volume+=volume}
     }
    }
   }
  }
  for(const v of [...Object.values(rows),...joints.values()]){v.fill=v.bedding+v.around+v.protection;v.backfill=v.excavation-v.pipe-v.fill;if(Math.abs(v.backfill)<1e-8)v.backfill=0}
- return {backfillConflicts:[...backfillConflicts.values()],edges:rows,joints:[...joints.values()].filter(v=>v.excavation>1e-7),conflicts:[...conflicts.values()].filter(v=>v.volume>1e-5),numerical:{method:'vertical-column-union',step:step??jointStep,crossSamples:crossSamples??jointCrossSamples,samples}};
+ return {aligned:[...aligned.values()],backfillConflicts:[...backfillConflicts.values()],edges:rows,joints:[...joints.values()].filter(v=>v.excavation>1e-7),conflicts:[...conflicts.values()].filter(v=>v.volume>1e-5),numerical:{method:'vertical-column-union',step:step??jointStep,crossSamples:crossSamples??jointCrossSamples,samples}};
 }

@@ -1,8 +1,61 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {SchemeSaver,legacyModels} from '../dist/project-library.js';
+import {api,ProjectLibrary,SchemeSaver,legacyModels} from '../dist/project-library.js';
 import {uid,seedProject} from '../dist/network-model.js';
 const model=()=>seedProject();
+test('save banner offers portal sign-in, and calculation errors do not hide confirmed saves',()=>{
+ const previous=globalThis.document,elements={};
+ globalThis.document={getElementById:id=>elements[id]??={dataset:{}}};
+ try{
+  const p=model(),library={active:{id:'s'},saver:{},checkStatus:()=>'errors',getModel:()=>p};
+  ProjectLibrary.prototype.saveStatus.call(library,'error',{status:401});
+  assert.equal(elements['server-save-login'].hidden,false);
+  assert.equal(elements['server-save-retry'].hidden,false);
+  assert.equal(elements['server-save-json'].hidden,false);
+  assert.match(elements['server-save-message'].textContent,/Войдите/);
+  ProjectLibrary.prototype.saveStatus.call(library,'saved');
+  assert.equal(elements['server-save-banner'].hidden,true);
+  assert.equal(elements['save-state'].textContent,'Сохранено в БД');
+  assert.match(elements['save-state'].title,/расчёту/);
+ }finally{if(previous===undefined)delete globalThis.document;else globalThis.document=previous}
+});
+test('portal HTML errors retain HTTP status for project creation and saving',async t=>{
+ for(const [status,pattern] of [[401,/Войдите на портал/],[403,/Нет доступа/],[413,/слишком большая/],[502,/502/]]){
+  const stub=t.mock.method(globalThis,'fetch',async()=>new Response('<html>nginx</html>',{status}));
+  await assert.rejects(api('/projects','POST',{name:'Проект'}),{status,message:pattern});
+  stub.mock.restore();
+ }
+ t.mock.method(globalThis,'fetch',async()=>Response.json({error:'Грунт отсутствует в справочнике.'},{status:400}));
+ await assert.rejects(api('/schemes/s','PUT',{}),{status:400,message:'Грунт отсутствует в справочнике.'});
+});
+test('expired login pauses autosave, keeps latest draft and retries with the original revision',async t=>{
+ const p=model(),sent=[],drafts=[],states=[];
+ t.mock.method(globalThis,'fetch',async(path,options)=>{
+  sent.push(JSON.parse(options.body));
+  return sent.length===1?new Response('Unauthorized',{status:401}):Response.json({revision:8});
+ });
+ const saver=new SchemeSaver({onState:(state,detail)=>states.push([state,detail?.status]),recovery:(_,m)=>drafts.push(m.name)});
+ saver.bind({id:'s',revision:7,model:p});
+ p.name='Первая';saver.queue(p);
+ assert.equal(await ProjectLibrary.prototype.leave.call({active:saver.active,beforeLeave:()=>true,saver}),false);
+ assert.deepEqual(states.at(-1),['error',401]);
+ p.name='Последняя';saver.queue(p);
+ assert.deepEqual(states.at(-1),['error',401]);
+ assert.equal(saver.dirty,true);assert.equal(drafts.at(-1),'Последняя');
+ await new Promise(resolve=>setTimeout(resolve,750));
+ assert.equal(sent.length,1);
+ assert.equal(await saver.flush(),true);
+ assert.deepEqual(sent.map(v=>[v.revision,v.model.name]),[[7,'Первая'],[7,'Последняя']]);
+ assert.equal(saver.dirty,false);assert.equal(saver.active.revision,8);
+});
+test('a newer scheme after login still triggers version conflict',async t=>{
+ const p=model();let calls=0;
+ t.mock.method(globalThis,'fetch',async()=>++calls===1?new Response('',{status:401}):Response.json({error:'Конфликт'},{status:409}));
+ const saver=new SchemeSaver();saver.bind({id:'s',revision:3,model:p});p.name='Правка';saver.queue(p);
+ assert.equal(await saver.flush(),false);assert.equal(await saver.flush(),false);
+ assert.equal(saver.conflict,true);assert.equal(saver.pending.name,'Правка');
+ assert.equal(await saver.flush(),false);assert.equal(calls,2);
+});
 test('saves serialize concurrent edits with the acknowledged revision',async()=>{
  const sent=[];let release;const saver=new SchemeSaver({send:async(path,method,body)=>{sent.push(structuredClone(body));if(sent.length===1)await new Promise(r=>release=r);return {revision:body.revision+1}}});
  const p=model();saver.bind({id:'scheme',revision:1,model:p});saver.queue(p);assert.equal(saver.dirty,false);
