@@ -339,6 +339,7 @@ function action(ev){const el=ev.target.closest('[data-action],[data-report-edge]
  }if(a==='catalog')return $('soil-catalog').click();
  if(a==='transform')return openTransform();
  if(a==='repair-issue'){
+  if(el.dataset.repairTab==='soils'&&/\.layers\.\d+\.(start|end)$/.test(el.dataset.repairPath))state.layerMode='depth';
  if(el.dataset.kind==='well')showWell(id);else showEdge(id);
  const section=Number(el.dataset.repairSection),station=Number(el.dataset.repairStation),route=edge(),resolved=route&&result.edges[route.id]?.res;
  if(el.dataset.repairSection!==''&&route?.sections[section]){state.section=section;state.ratio=(route.sections[section].a+route.sections[section].b)/2}
