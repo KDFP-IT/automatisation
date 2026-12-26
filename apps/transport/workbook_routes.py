@@ -1,7 +1,9 @@
 """Read the route workbook and render the approval document."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 import math
+import re
+import json
 from pathlib import Path
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
@@ -15,7 +17,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
 
-HEADERS = ("Адрес отправления", "Адрес объекта", "Поставщик", "Материал", "Примечание")
+HEADERS = ("Адрес отправления", "Адрес объекта", "Поставщик", "Материал", "Примечание", "ИНН", "КПП")
 MAX_UPLOAD = 5 * 1024 * 1024
 MAX_ROWS = 30
 
@@ -28,9 +30,11 @@ class Shipment:
     supplier: str
     material: str
     note: str = ""
+    inn: str = ""
+    kpp: str = ""
 
 
-def load_shipments(content: bytes) -> list[Shipment]:
+def load_shipments(content: bytes, allow_missing=False) -> list[Shipment]:
     if len(content) > MAX_UPLOAD:
         raise ValueError("Размер Excel превышает 5 МБ.")
     stream = BytesIO(content)
@@ -65,14 +69,14 @@ def load_shipments(content: bytes) -> list[Shipment]:
                 if cell.data_type in ("f", "e"):
                     raise ValueError(f"Строка {number}, «{header}» — требуется обычный текст.")
                 label = str(cell.value or "").strip()
-                if len(label) > 400:
+                if header != "Примечание" and len(label) > 400:
                     raise ValueError(f"Строка {number}, «{header}» — максимум 400 символов.")
                 return label
 
             fields = [value(header) for header in HEADERS]
             if not any(fields):
                 continue
-            if not all(fields[:2]):
+            if not allow_missing and not all(fields[:2]):
                 raise ValueError(f"Строка {number} — заполните оба адреса.")
             shipments.append(Shipment(number, *fields))
             if len(shipments) > MAX_ROWS:
@@ -82,6 +86,74 @@ def load_shipments(content: bytes) -> list[Shipment]:
         return shipments
     finally:
         workbook.close()
+
+
+def needs_confirmation(row):
+    return not row.address_from or bool(re.search(
+        r"(?:отгрузк\w*|склад\w*)[^.;]{0,55}не\s+(?:подтверж|указ|извест|определ|найден)|"
+        r"юридическ\w*\s+адрес|адрес\s+(?:офиса|поставщика)|использован\w* адрес|"
+        r"склад отсутствует|нет (?:данных о )?склада|вместо склада",
+        row.note, re.I))
+
+
+def address_groups(shipments):
+    groups = {}
+    for shipment in shipments:
+        for field in ("address_from", "address_to"):
+            address = getattr(shipment, field)
+            key = field, " ".join(address.strip('«»" ').casefold().split()) if address else shipment.row
+            confirm = field == "address_from" and needs_confirmation(shipment)
+            if field == "address_from":
+                key = (*key, shipment.inn, shipment.kpp, shipment.supplier, confirm)
+            if key not in groups:
+                hint = ""
+                if not address:
+                    hint = "Адрес отсутствует. Заполните его перед расчётом."
+                elif (re.search(r"\b(мост|строительство|реконструкция|капремонт|ремонт|путепровод|объект)\b", key[1])
+                        and not re.search(r"\b(г\.|город\b|пос[. ]|село\b|деревня\b|область\b|край\b)", key[1])):
+                    hint = "Похоже на название объекта. Проверьте город и точку подъезда."
+                elif re.search(r"\b(?:ул\.|улица\b|проспект\b|шоссе\b)", key[1]) and not re.search(r"\d", key[1]):
+                    hint = "Улица без номера дома. Уточните точку подъезда."
+                elif re.fullmatch(r"(?:г\.?\s+)?[а-яё-]+", key[1]):
+                    hint = "Указан только населённый пункт. Для точного расчёта добавьте улицу и дом."
+                groups[key] = dict(field=field, address=address, rows=[], hint=hint,
+                                   confirm=confirm, reason=shipment.note[:300] if confirm else "", inn=shipment.inn if field == "address_from" else "",
+                                   kpp=shipment.kpp if field == "address_from" else "")
+            groups[key]["rows"].append(shipment.row)
+    return sorted(groups.values(), key=lambda item: not (item["hint"] or item["confirm"]))
+
+
+def apply_edits(shipments, raw):
+    try:
+        edits = json.loads(raw)
+    except ValueError:
+        raise ValueError("Не удалось прочитать исправления адресов.") from None
+    groups = address_groups(shipments)
+    if not isinstance(edits, list) or len(edits) > len(groups):
+        raise ValueError("Проверьте список исправлений.")
+    changes = {}
+    confirmed = set()
+    seen = set()
+    for edit in edits:
+        index = edit.get("index") if isinstance(edit, dict) else None
+        if type(index) is not int or not 0 <= index < len(groups) or index in seen:
+            raise ValueError("Заново выберите Excel для проверки адресов.")
+        seen.add(index)
+        group = groups[index]
+        value = edit.get("value")
+        if (group != edit.get("group") or not isinstance(value, str)
+                or not 1 <= len(value.strip()) <= 400 or not value.isprintable()):
+            raise ValueError("Проверьте адрес и соответствие строк исходному Excel.")
+        if edit.get("legal") and edit.get("confirmed") is not True:
+            raise ValueError("Подтвердите отгрузку по юридическому адресу.")
+        if edit.get("confirmed") is True:
+            confirmed.update(group["rows"] if group["field"] == "address_from" else [])
+        for row in group["rows"]:
+            changes.setdefault(row, {})[group["field"]] = value.strip()
+    missing = [str(row.row) for row in shipments if needs_confirmation(row) and row.row not in confirmed]
+    if missing:
+        raise ValueError("Подтвердите места отгрузки в строках " + ", ".join(missing))
+    return [replace(item, **changes.get(item.row, {})) for item in shipments]
 
 
 def km(value):

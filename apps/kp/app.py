@@ -85,6 +85,9 @@ class ProcessingStopped(Exception):
 
 
 def reserve(owner, data, files):
+    shared = data.get('route_destination', '')
+    if not isinstance(shared, str) or len(shared) > 400 or not shared.isprintable():
+        raise ow.ApiError('Проверьте адрес объекта — одна строка до 400 символов.')
     key = key_for(data)
     with LOCK:
         now = time.monotonic()
@@ -96,7 +99,7 @@ def reserve(owner, data, files):
         if sum(job['busy'] for job in JOBS.values()) >= MAX_JOBS:
             raise ow.ApiError('Очередь обработки КП заполнена. Повторите позже.')
         identifier = uuid4().hex
-        job = {'id':identifier,'owner':owner,'model':'','skill':SKILL,'busy':True,'stage':'Ожидание обработки','done':0,'total':len(files),
+        job = {'route_destination':shared.strip(),'id':identifier,'owner':owner,'model':'','skill':SKILL,'busy':True,'stage':'Ожидание обработки','done':0,'total':len(files),
                'stop_requested':False,'operation':'files','started_at':time.time(),'pending_message':'',
                'rows':[],'sources':[],'warnings':[],'history':[],'raw':'','error':'','revision':0,'updated':now,
                'documents':[{'name':file['name'],'state':'pending','stage':'В очереди','rows':[],'routes':[]} for file in files]}
@@ -130,8 +133,9 @@ def process_file(job, key, index, file):
         return None
     with LOCK:
         document['rows'] = result['rows']
-        document['routes'] = result.get('routes', [])
+        document['routes'] = ow.map_routes(result.get('routes', []), job.get('route_destination', ''))
         document['approval'] = result.get('approval', [])
+        document['routes'] = ow.export_routes(document)
         document['sha256'] = result.get('sha256', '')
         document['state'] = 'complete' if result['rows'] else 'failed'
         document['stage'] = 'Готово' if result['rows'] else 'Нет результата'

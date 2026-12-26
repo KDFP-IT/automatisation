@@ -11,11 +11,13 @@ import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from address_advice import advice
+from route_service import map_query
 
 from report_builder import build_excel_report, build_word_report
 from route_service import OUTPUT_DIR, YandexRouteService, auto_leg
-from workbook_routes import MAX_UPLOAD, approval_report, load_shipments
+from workbook_routes import MAX_UPLOAD, approval_report, load_shipments, address_groups, apply_edits
 
 service = YandexRouteService()
 log = logging.getLogger(__name__)
@@ -34,6 +36,8 @@ async def manual_calculation():
     if calculation_busy():
         raise HTTPException(429, detail="Транспортный инструмент занят другим расчётом. Повторите после его завершения.")
     manual_active = True
+    service._points.clear()
+    service._tariffs.clear()
     try:
         yield
     finally:
@@ -78,9 +82,12 @@ MOCK_ITEMS = [
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await service.start()
+    updater = asyncio.create_task(service.station_finder.periodic_update())
     try:
         yield
     finally:
+        updater.cancel()
+        await asyncio.gather(updater, return_exceptions=True)
         if batch_task is not None and not batch_task.done():
             batch_task.cancel()
             await asyncio.gather(batch_task, return_exceptions=True)
@@ -99,6 +106,22 @@ app.add_middleware(
 
 
 app.mount("/assets", StaticFiles(directory=Path(__file__).with_name("assets")), name="assets")
+
+
+class AddressQuery(BaseModel):
+    address: str = Field("", max_length=400)
+    inn: str = Field("", max_length=12)
+    kpp: str = Field("", max_length=9)
+
+
+@app.post("/address-advice")
+async def address_advice(request: Request, query: AddressQuery):
+    if not request.headers.get("X-Auth-User"):
+        raise HTTPException(401)
+    try:
+        return await asyncio.to_thread(advice, map_query(query.address), query.inn, query.kpp)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
 
 
 class RouteRequest(BaseModel):
@@ -203,12 +226,25 @@ def routedistance(route):
     return route.get("distance_km")
 
 
-async def run_batch(job, shipments, role, signatory):
+async def run_batch(job, shipments, role, signatory, previous=None):
     results = []
+    job["results"] = results
+    service._points.clear()
+    service._tariffs.clear()
+    saved = {item: (variants, note) for item, variants, note in (previous or []) if variants}
     try:
         for shipment in shipments:
+            if shipment in saved:
+                variants, note = saved[shipment]
+                results.append((shipment, variants, note))
+                if note:
+                    job["warnings"].append(f"Строка {shipment.row}. {note}")
+                job["done"] += 1
+                continue
+            def update_stage(label):
+                job["stage"] = f"Строка {shipment.row} · {label}"
             try:
-                route = await service.build_combined_route(shipment.address_from, shipment.address_to, full_route=True)
+                route = await service.build_combined_route(shipment.address_from, shipment.address_to, full_route=True, progress=update_stage)
                 if route.get("mode") == "error" or route.get("distance_km") is None:
                     reason = route.get("rail_error") or route.get("comparison_summary") or "причина не указана"
                     variants, note = [], f"Маршрут не рассчитан ({reason})."
@@ -234,7 +270,7 @@ async def run_batch(job, shipments, role, signatory):
                     # По ТЗ свыше 200 км требуется авто/ЖД-сравнение или приоритет ЖД.
                     # Прямой авто не подменяет несобравшийся ЖД-вариант: строка нерассчитанная.
                     reason = route.get("rail_error") or route.get("comparison_summary") or "причина не указана"
-                    variants, note = [], f"Комбинированный маршрут не собран ({reason})."
+                    variants, note = [], f"Автомобильный путь найден ({route['distance_km']} км). Вариант с ЖД не рассчитан. {reason}."
                 if combined:
                     note = route.get("station_note", "")
                 for _, legs in variants:
@@ -250,6 +286,7 @@ async def run_batch(job, shipments, role, signatory):
             if note:
                 job["warnings"].append(f"Строка {shipment.row}. {note}")
             job["done"] += 1
+        job["stage"] = "Формирование Word"
         if any(variants for _, variants, _ in results):
             job["file"] = await asyncio.to_thread(approval_report, results, OUTPUT_DIR, role, signatory)
         else:
@@ -261,8 +298,23 @@ async def run_batch(job, shipments, role, signatory):
         job["finished"] = monotonic()
 
 
+@app.post("/check-addresses")
+async def check_addresses(request: Request, workbook: UploadFile = File(...)):
+    if not request.headers.get("X-Auth-User"):
+        raise HTTPException(401)
+    try:
+        rows = await asyncio.to_thread(load_shipments, await workbook.read(MAX_UPLOAD + 1), True)
+        return {"groups": address_groups(rows)}
+    except ValueError as error:
+        raise HTTPException(400, detail=str(error)) from error
+    finally:
+        await workbook.close()
+
+
 @app.post("/batch")
 async def start_batch(request: Request, workbook: UploadFile = File(...),
+                      previous_id: str = Form("", max_length=32),
+                      edits: str = Form("[]", max_length=150000),
                       role: str = Form(..., max_length=200), signatory: str = Form(..., max_length=120)):
     global batch_task
     json_response = "application/json" in request.headers.get("accept", "")
@@ -285,17 +337,27 @@ async def start_batch(request: Request, workbook: UploadFile = File(...),
     if not (workbook.filename or "").lower().endswith(".xlsx") or not role.strip() or not signatory.strip():
         return reject("Выберите XLSX и заполните реквизиты согласующего.", 400)
     try:
-        shipments = await asyncio.to_thread(load_shipments, await workbook.read(MAX_UPLOAD + 1))
+        shipments = await asyncio.to_thread(load_shipments, await workbook.read(MAX_UPLOAD + 1), True)
+        shipments = apply_edits(shipments, edits)
+        missing = [str(item.row) for item in shipments if not item.address_from or not item.address_to]
+        if missing:
+            return reject("Заполните оба адреса в строках " + ", ".join(missing), 400)
     except ValueError as error:
         return reject(str(error), 400)
     finally:
         await workbook.close()
     if calculation_busy():
         return reject("Транспортный инструмент занят другим расчётом. Повторите после его завершения.", 429)
+    previous = None
+    if previous_id:
+        prior = owned_job(request, previous_id)
+        if not prior.get("finished") or monotonic() - prior["finished"] > 3600:
+            return reject("Предыдущий расчёт недоступен. Запустите полный расчёт.", 409)
+        previous = prior.get("results")
     identifier = uuid4().hex
     job = {"owner": owner, "total": len(shipments), "done": 0, "warnings": [], "finished": None, "name": workbook.filename}
     batch_jobs[identifier] = job
-    batch_task = asyncio.create_task(run_batch(job, shipments, role.strip(), signatory.strip()))
+    batch_task = asyncio.create_task(run_batch(job, shipments, role.strip(), signatory.strip(), previous))
     if json_response:
         return JSONResponse({"id": identifier}, status_code=202)
     return RedirectResponse(f"/transport/batch/{identifier}", status_code=303)
@@ -314,6 +376,8 @@ async def batch_status(request: Request, identifier: str):
     if "application/json" in request.headers.get("accept", ""):
         return JSONResponse({
             "name": job["name"], "done": job["done"], "total": job["total"],
+            "stage": job.get("stage"),
+            "failed": [item.row for item, variants, _ in job.get("results", []) if not variants],
             "warnings": job["warnings"], "finished": job["finished"] is not None,
             "error": job.get("error"),
             "download": f"/transport/batch/{identifier}/word" if job.get("file") else None,
@@ -459,7 +523,8 @@ async def build_api(req: RouteRequest):
     try:
         async with manual_calculation():
             res = await service.build_combined_route(req.address_from, req.address_to, full_route=True)
-        res["download_url"] = f"/transport/files/{escape(str(res['image_file']), quote=True)}"
+        if res.get("image_file"):
+            res["download_url"] = f"/transport/files/{escape(str(res['image_file']), quote=True)}"
         if res.get("rail_image_file"):
             res["rail_download_url"] = f"/transport/files/{escape(str(res['rail_image_file']), quote=True)}"
         return res
