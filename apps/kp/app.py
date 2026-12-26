@@ -4,11 +4,11 @@ import json
 import os
 import re
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from io import BytesIO
-from threading import Lock
+from threading import Event, Lock
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -23,8 +23,10 @@ FILE_WORKERS = max(1, min(4, int(os.getenv('KP_FILE_WORKERS', '4'))))
 MAX_TOTAL = 100 * 1024 * 1024
 JOBS = {}
 LOCK = Lock()
-POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix='kp')
+MAX_JOBS = 4
+POOL = ThreadPoolExecutor(max_workers=MAX_JOBS, thread_name_prefix='kp')
 FILE_POOL = ThreadPoolExecutor(max_workers=FILE_WORKERS, thread_name_prefix='kp-file')
+FILE_BATCHES = {}
 APPROVAL_ROOT = Path(os.getenv('KP_APPROVAL_DIR','/approval-data'))
 
 
@@ -91,7 +93,7 @@ def reserve(owner, data, files):
                 del JOBS[identifier]
         if any(job['busy'] and job['owner'] == owner for job in JOBS.values()):
             raise ow.ApiError('У вас уже выполняется обработка КП.')
-        if sum(job['busy'] for job in JOBS.values()) >= 4:
+        if sum(job['busy'] for job in JOBS.values()) >= MAX_JOBS:
             raise ow.ApiError('Очередь обработки КП заполнена. Повторите позже.')
         identifier = uuid4().hex
         job = {'id':identifier,'owner':owner,'model':'','skill':SKILL,'busy':True,'stage':'Ожидание обработки','done':0,'total':len(files),
@@ -144,6 +146,44 @@ def process_file(job, key, index, file):
     return result
 
 
+def dispatch_files():
+    """Assign free slots to the batch with the fewest running files. LOCK is held."""
+    while sum(batch['running'] for batch in FILE_BATCHES.values()) < FILE_WORKERS:
+        ready = [batch for batch in FILE_BATCHES.values()
+                 if not batch['job']['stop_requested'] and batch['next'] < len(batch['files'])]
+        if not ready:
+            break
+        batch = min(ready, key=lambda item: item['running'])
+        identifier = batch['job']['id']
+        # Rotate ties so even when there are more users than slots, everyone gets a turn.
+        FILE_BATCHES[identifier] = FILE_BATCHES.pop(identifier)
+        index = batch['next']
+        batch['next'] += 1
+        batch['running'] += 1
+        FILE_POOL.submit(run_scheduled_file, batch, index)
+    for batch in FILE_BATCHES.values():
+        if not batch['running'] and (batch['job']['stop_requested'] or batch['next'] == len(batch['files'])):
+            batch['finished'].set()
+
+
+def run_scheduled_file(batch, index):
+    job = batch['job']
+    file = batch['files'][index]
+    try:
+        batch['results'][index] = process_file(job, batch['key'], index, file)
+    except Exception:
+        with LOCK:
+            job['documents'][index]['state'] = 'failed'
+            job['documents'][index]['stage'] = 'Не обработан'
+            job['warnings'].append(f"{file['name']}: ошибка обработки КП.")
+    finally:
+        with LOCK:
+            if job['documents'][index]['state'] != 'cancelled':
+                job['done'] += 1
+            batch['running'] -= 1
+            dispatch_files()
+
+
 def process(job,key,files):
     try:
         with LOCK:
@@ -156,24 +196,15 @@ def process(job,key,files):
             if job['stop_requested']:
                 return
             job['stage'] = 'Обработка КП'
-        results = [None] * len(files)
-        remaining = iter(enumerate(files))
-        pending = {}
-        for _ in range(min(FILE_WORKERS, len(files))):
-            index, file = next(remaining)
-            pending[FILE_POOL.submit(process_file, job, key, index, file)] = index
-        while pending:
-            finished, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for future in finished:
-                index = pending.pop(future)
-                results[index] = future.result()
-                with LOCK:
-                    if job['documents'][index]['state'] != 'cancelled':
-                        job['done'] += 1
-                    next_file = None if job['stop_requested'] else next(remaining, None)
-                if next_file is not None:
-                    i, file = next_file
-                    pending[FILE_POOL.submit(process_file, job, key, i, file)] = i
+        batch = {'job':job, 'key':key, 'files':files, 'next':0, 'running':0,
+                 'results':[None] * len(files), 'finished':Event()}
+        with LOCK:
+            FILE_BATCHES[job['id']] = batch
+            dispatch_files()
+        batch['finished'].wait()
+        with LOCK:
+            FILE_BATCHES.pop(job['id'], None)
+        results = batch['results']
         with LOCK:
             for file, result in zip(files, results):
                 if result is not None:
@@ -328,7 +359,7 @@ class Handler(BaseHTTPRequestHandler):
         path=urlsplit(self.path).path
         if path=='/kp/api/health': return self.reply(200,{'status':'ok'})
         if not self.owner(): return self.reply(401,{'error':'Требуется авторизация.'})
-        if path=='/kp/api/config': return self.reply(200,{'configured':bool(SERVER_KEY)})
+        if path=='/kp/api/config': return self.reply(200,{'configured':bool(SERVER_KEY),'file_workers':FILE_WORKERS,'max_jobs':MAX_JOBS})
         if path=='/kp/api/jobs/current':
             with LOCK:
                 jobs = [j for j in JOBS.values() if j['owner'] == self.owner() and (j['busy'] or time.monotonic() - j['updated'] <= 3600)]
@@ -402,6 +433,7 @@ class Handler(BaseHTTPRequestHandler):
                     if job['busy'] and job['operation']=='files':
                         job['stop_requested']=True
                         job['stage']='Остановка обработки'
+                        dispatch_files()
                     result=self.public_job(job)
                 return self.reply(200,result)
             if len(parts)==5 and parts[:3]==['kp','api','jobs'] and parts[4]=='refine':
@@ -413,7 +445,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not job: return self.reply(404,{'error':'Задание недоступно.'})
                     if job['busy'] or not job['rows']: raise ow.ApiError('Дождитесь результатов обработки.')
                     if any(j['busy'] and j['owner']==self.owner() for j in JOBS.values()): raise ow.ApiError('У вас уже выполняется обработка КП.')
-                    if sum(j['busy'] for j in JOBS.values())>=4: raise ow.ApiError('Очередь заполнена.')
+                    if sum(j['busy'] for j in JOBS.values())>=MAX_JOBS: raise ow.ApiError('Очередь заполнена.')
                     job['busy']=True; job['stage']='Уточнение результата'; job['error']=''
                     job['operation']='chat'; job['started_at']=time.time(); job['pending_message']=message
                     POOL.submit(improve,job,key,message,mode)
