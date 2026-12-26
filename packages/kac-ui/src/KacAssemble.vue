@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 // useToast, UApp, UIcon и остальные Nuxt-компоненты резолвит хост через auto-import.
 import { analyse, collectDrop, emptyAnalysis, filesFromInput } from './composables/useOffers'
+import { checkInput } from './composables/fileCheck'
 import { loadHealth, useKacJob } from './composables/useKacJob'
 
 const foldersInput = ref()
@@ -9,6 +10,80 @@ const docxInput = ref()
 
 const docxFile = ref()
 const xlsxFile = ref()
+const original = ref(false)
+const editing = ref(false)
+const book = ref()
+const catalog = ref()
+const inspecting = ref(false)
+const offerSelect = ref()
+const operations = [
+  { id: 'replace', label: 'Заменить', icon: 'i-lucide-replace' },
+  { id: 'insert', label: 'Добавить', icon: 'i-lucide-file-plus-2' },
+  { id: 'delete', label: 'Удалить', icon: 'i-lucide-trash-2' }
+]
+async function inspectBook() {
+  error.value = ''
+  inspecting.value = true
+  const selected = book.value
+  try {
+    const data = await run({ action: 'inspect', book: selected })
+    if (selected === book.value) catalog.value = data
+  } catch (problem) {
+    error.value = problem.message
+  } finally {
+    inspecting.value = false
+  }
+}
+
+function chooseOffer(event) {
+  const item = catalog.value?.offers[event.target.value]
+  if (!item) {
+    range.value = ''
+    return
+  }
+  range.value = action.value === 'insert' || item.first === item.last
+    ? String(item.last) : item.first + '-' + item.last
+  error.value = ''
+}
+const replacement = ref()
+const action = ref('replace')
+const range = ref('')
+const pages = computed(() => range.value.trim().replace(/\s*[-–—]\s*/g, '-'))
+const summary = computed(() => {
+  const data = result.value
+  if (!data) return ''
+  return editing.value
+    ? `Страниц в результате: ${data.pages} · удалено: ${data.removed} · вставлено: ${data.added}`
+    : `Разделов: ${data.sections} · страниц КП: ${data.pages}`
+})
+
+function selectMode(value) {
+  editing.value = value
+  error.value = ''
+}
+
+function choosePdf(file, isBook) {
+  if (!file || inspecting.value) return
+  if (isBook) {
+    catalog.value = undefined
+    range.value = ''
+  }
+  if (!(isBook ? /\.(pdf|docx)$/i : /\.pdf$/i).test(file.name) || !file.size) {
+    if (isBook) book.value = undefined
+    else replacement.value = undefined
+    error.value = isBook ? 'Выберите заполненный DOCX или PDF.' : 'Выберите непустой файл PDF.'
+    return
+  }
+  error.value = ''
+  if (isBook) book.value = file
+  else replacement.value = file
+  if (isBook) inspectBook()
+}
+
+function clearEdit() {
+  catalog.value = book.value = replacement.value = undefined
+  range.value = error.value = ''
+}
 const xlsxInput = ref()
 const xlsxDragActive = ref(false)
 const analysis = ref(emptyAnalysis())
@@ -20,11 +95,41 @@ const structureOpen = ref(false)
 const compositionOpen = ref(false)
 const excludeUnnumbered = ref(false)
 const error = ref('')
+const alertBox = ref()
+watch(error, async value => {
+  if (!value) return
+  await nextTick()
+  alertBox.value?.$el?.scrollIntoView?.({ block: 'center' })
+})
 const phase = ref('form')
 const result = ref()
 
 const toast = useToast()
-const { progress, stage, job, run } = useKacJob()
+const { progress, stage, job, run, earlyWarnings } = useKacJob()
+const fileErrors = ref([])
+const checking = ref(false)
+const inputs = computed(() => {
+  if (editing.value) return action.value !== 'delete' && replacement.value ? [{ file: replacement.value }] : []
+  return [
+    ...[docxFile.value, xlsxFile.value].filter(Boolean).map(file => ({ file })),
+    ...analysis.value.sections.flatMap(section => section.files)
+  ]
+})
+watch(inputs, async (files, previous, onCleanup) => {
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  checking.value = true
+  fileErrors.value = []
+  const errors = []
+  for (let i = 0; i < files.length; i += 12) {
+    const batch = await Promise.all(files.slice(i, i + 12).map(({ file, path }) => checkInput(file, path)))
+    if (cancelled) return
+    errors.push(...batch.filter(Boolean))
+    fileErrors.value = errors.slice(0, 10)
+  }
+  if (errors.length > 10) fileErrors.value.push('Ещё файлов с ошибками: ' + (errors.length - 10))
+  checking.value = false
+}, { flush: 'sync' })
 
 const radius = 52
 const circumference = 2 * Math.PI * radius
@@ -40,8 +145,11 @@ const ignoredTotal = computed(() => (
 ))
 
 const stageLabel = computed(() => {
+  if (stage.value === 'preparing' || stage.value === 'preflight') return 'Проверяю Word, Excel и все PDF перед сборкой'
+  if (stage.value === 'spreadsheet') return 'Проверяю печать сводной таблицы'
   if (stage.value === 'upload') return 'Загружаю файлы'
   if (stage.value === 'queued') return 'Задача в очереди'
+  if (stage.value === 'editing') return 'Обновляю страницы PDF'
   if (stage.value === 'exporting') return 'Собираю PDF и оглавление'
   if (stage.value === 'rendering') {
     const done = job.value?.sections_done ?? 0
@@ -75,7 +183,10 @@ function onFolders(event) {
 
 function onDocx(event) {
   const file = event.target.files?.[0]
-  if (file) docxFile.value = file
+  if (file) {
+    error.value = ''
+    docxFile.value = file
+  }
   event.target.value = ''
 }
 
@@ -86,6 +197,7 @@ function selectXlsx(files) {
     error.value = 'Выберите сводную таблицу в формате XLSX.'
     return
   }
+  original.value = false
   xlsxFile.value = file
   error.value = ''
 }
@@ -102,11 +214,13 @@ function onDocxDrop(event) {
 }
 
 function clearDocx() {
+  error.value = ''
   docxFile.value = undefined
   result.value = undefined
 }
 
 function apply(files) {
+  error.value = ''
   analysis.value = files.length ? analyse(files) : emptyAnalysis()
   excludeUnnumbered.value = false
   if (analysis.value.docx && !docxFile.value) docxFile.value = analysis.value.docx
@@ -132,8 +246,24 @@ async function onDrop(event) {
 }
 
 function validate() {
-  const found = []
+  const found = [...fileErrors.value]
+  if (checking.value) found.push("Проверяю выбранные файлы…")
   if (!available.value) found.push('Обработчик КАЦ недоступен.')
+  if (editing.value) {
+    if (inspecting.value) found.push('Читаю страницы и ищу КП…')
+    else if (!catalog.value) found.push('Загрузите готовый КАЦ в PDF или заполненный Word.')
+    if (action.value === 'insert' && pages.value.includes('-')) found.push('Укажите один лист, после которого добавить страницы.')
+    if (!/^[1-9]\d{0,5}(-[1-9]\d{0,5})?$/.test(pages.value)) {
+      found.push('Укажите страницу или непрерывный диапазон, например 41 или 41–43.')
+    } else {
+      const [first, last] = pages.value.split('-').map(Number)
+      if (Math.max(first, last || first) > catalog.value?.pages) found.push('В документе только ' + catalog.value.pages + ' стр. Проверьте диапазон.')
+      if (action.value === 'delete' && first === 1 && (last || first) === catalog.value?.pages) found.push('Оставьте хотя бы одну страницу КАЦ.')
+      if (last < first) found.push('Начальная страница должна идти раньше конечной.')
+    }
+    if (action.value !== 'delete' && !replacement.value) found.push('Загрузите PDF с новыми страницами.')
+    return found
+  }
   if (!sourceDocx.value && !configuredTemplate.value) found.push('Выберите основной документ DOCX.')
   if (!analysis.value.totals.pdfs) found.push('В выбранных папках нет PDF в папках вида «Раздел 1 - Название».')
   found.push(...analysis.value.issues)
@@ -145,15 +275,15 @@ function download(kind, id = result.value.id) {
   window.location.assign(`/kac/api/jobs/${id}/${kind}`)
 }
 
-function openPdf() {
-  window.open(`/kac/api/jobs/${result.value.id}/pdf?inline=1`, '_blank', 'noopener')
+function openPdf(id = result.value.id) {
+  window.open(`/kac/api/jobs/${id}/pdf?inline=1`, '_blank', 'noopener')
 }
 
 function notifyDone() {
   const { id, has_xlsx } = result.value
   toast.add({
-    title: 'КАЦ собран',
-    description: `Разделов: ${result.value.sections} · страниц КП: ${result.value.pages}`,
+    title: editing.value ? 'Страницы обновлены' : 'КАЦ собран',
+    description: summary.value,
     color: 'success',
     icon: 'i-lucide-circle-check',
     duration: 15000,
@@ -167,11 +297,18 @@ function notifyDone() {
 }
 
 async function submit() {
-  if (problems.value.length) return
+  if (inspecting.value || problems.value.length) return
   error.value = ''
   phase.value = 'progress'
   try {
-    result.value = await run({
+    result.value = await run(editing.value ? {
+      action: action.value,
+      pages: pages.value,
+      revision: catalog.value.id,
+      replacement: action.value !== 'delete' ? replacement.value : undefined
+    } : {
+      sections: analysis.value.sections.map(node => Number(node.number)),
+      original: Boolean(xlsxFile.value && original.value),
       docx: sourceDocx.value,
       xlsx: xlsxFile.value,
       offers: analysis.value.sections.flatMap(node => node.files)
@@ -185,6 +322,7 @@ async function submit() {
 }
 
 function reset() {
+  if (editing.value) clearEdit()
   result.value = undefined
   error.value = ''
   phase.value = 'form'
@@ -208,7 +346,7 @@ onMounted(async () => {
         <div>
           <h1 class="text-3xl font-bold tracking-[-0.035em] text-highlighted sm:text-4xl">Собрать КАЦ</h1>
           <p class="mt-2 max-w-3xl text-muted">
-            Загрузите основной документ и коммерческие предложения, распределённые по разделам.
+            {{ editing ? 'Загрузите заполненный Word или готовый PDF. Проверьте страницы в предпросмотре и выберите, что изменить.' : 'Загрузите основной документ и коммерческие предложения по разделам.' }}
           </p>
         </div>
         <UButton
@@ -223,17 +361,80 @@ onMounted(async () => {
       </div>
 
       <template v-if="phase === 'form'">
+        <div class="mt-6 flex flex-wrap gap-2">
+          <UButton icon="i-lucide-folder-open" label="Собрать из исходников" :disabled="inspecting" :aria-pressed="!editing"
+            :color="editing ? 'neutral' : 'primary'" :variant="editing ? 'outline' : 'solid'" @click="selectMode(false)" />
+          <UButton icon="i-lucide-file-pen-line" label="Изменить существующий КАЦ" :aria-pressed="editing"
+            :color="editing ? 'primary' : 'neutral'" :variant="editing ? 'solid' : 'outline'" @click="selectMode(true)" />
+        </div>
         <UAlert
           v-if="error"
+          ref="alertBox"
+          role="alert"
           class="mt-6"
           color="error"
           variant="subtle"
           icon="i-lucide-triangle-alert"
-          title="Сборка не запущена"
+          title="Не удалось обработать документы"
           :description="error"
         />
 
-        <form
+        <form v-if="editing" class="mt-6 grid gap-6 rounded-2xl border border-default bg-default p-5 sm:p-7" @submit.prevent="submit">
+          <div class="flex flex-wrap items-end gap-5">
+            <fieldset>
+              <legend class="mb-2 text-sm font-medium">Действие</legend>
+              <div class="flex flex-wrap gap-2">
+                <UButton v-for="mode in operations" :key="mode.id" type="button"
+                  :icon="mode.icon" :label="mode.label"
+                  :aria-pressed="action === mode.id" :variant="action === mode.id ? 'solid' : 'outline'"
+                  :color="action === mode.id ? 'primary' : 'neutral'" @click="action = mode.id; error = ''" />
+              </div>
+            </fieldset>
+            <div class="grid gap-2">
+              <label class="text-sm font-medium" for="kac-pages">{{ action === 'insert' ? 'После какой страницы' : 'Страница или диапазон' }}</label>
+              <UInput id="kac-pages" v-model="range" placeholder="Например, 41 или 41–43" class="w-60" @input="error = ''; if (offerSelect) offerSelect.value = ''" />
+            </div>
+          </div>
+          <p class="text-sm text-muted">Считайте от первой страницы файла, включая обложку. Ориентируйтесь на счётчик PDF, даже если на листе напечатан другой номер.</p>
+          <div class="grid gap-5" :class="{ 'sm:grid-cols-2': action !== 'delete' }">
+            <label v-for="slot in (action !== 'delete' ? ['book', 'replacement'] : ['book'])" :key="slot"
+              class="grid min-h-44 min-w-0 cursor-pointer content-center justify-items-center gap-2 rounded-xl border-2 border-dashed border-default px-5 py-6 text-center hover:border-primary focus-within:border-primary"
+              @dragover.prevent @drop.prevent="choosePdf($event.dataTransfer.files[0], slot === 'book')">
+              <UIcon :name="slot === 'book' ? 'i-lucide-book-open' : 'i-lucide-file-plus-2'" class="size-7 text-primary" />
+              <span class="font-semibold">{{ slot === 'book' ? 'Готовый КАЦ' : 'Новые страницы' }}</span>
+              <span class="max-w-full break-all text-sm text-muted">{{ (slot === 'book' ? book : replacement)?.name || (slot === 'book' ? 'Выберите или перетащите PDF или DOCX' : 'Выберите или перетащите PDF') }}</span>
+              <input type="file" :disabled="inspecting" :accept="slot === 'book' ? '.pdf,.docx' : '.pdf'" class="sr-only" @change="choosePdf($event.target.files[0], slot === 'book'); $event.target.value = ''">
+            </label>
+          </div>
+          <p v-if="inspecting" role="status" class="text-sm text-muted">Читаю КАЦ и ищу предложения… {{ progress }}%</p>
+          <div v-if="catalog" class="grid gap-3">
+            <div class="flex flex-wrap items-center gap-3">
+              <strong>В документе {{ catalog.pages }} стр.</strong>
+              <UButton type="button" color="neutral" variant="outline" icon="i-lucide-file-text" label="Открыть перед правкой" @click="openPdf(catalog.id)" />
+            </div>
+            <p v-if="catalog.word" class="text-sm text-muted">Word переведён в PDF. Номера страниц могут отличаться от Word. Сверьтесь с предпросмотром.</p>
+            <label v-if="catalog.offers.length" class="grid min-w-0 gap-2 text-sm">Выберите КП или введите страницы вручную
+              <select ref="offerSelect" :key="action" class="w-full rounded-lg border border-default bg-default p-2" @change="chooseOffer">
+                <option value="">Указать страницы вручную</option>
+                <option v-for="(offer, i) in catalog.offers" :key="i" :value="i">
+                  Раздел {{ offer.section }} · {{ offer.name }} · стр. {{ offer.first }}{{ offer.last === offer.first ? '' : '–' + offer.last }}
+                </option>
+              </select>
+            </label>
+            <p v-else class="text-sm text-muted">В файле нет меток КП. Откройте предпросмотр и укажите страницы вручную.</p>
+          </div>
+          <UAlert color="info" variant="subtle" icon="i-lucide-info" title="Результат сохранится в новом PDF"
+            description="Все листы нового файла вставятся по порядку. Для КП с метками программа проверит нумерацию и ссылки оглавления. Для обычных страниц проверьте номера вручную." />
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <p class="text-sm text-muted" aria-live="polite">{{ problems[0] || 'Готово к обработке' }}</p>
+            <div class="flex gap-2">
+              <UButton type="button" color="neutral" variant="ghost" label="Очистить" :disabled="inspecting" @click="clearEdit" />
+              <UButton type="submit" icon="i-lucide-file-check" :disabled="!canSubmit" :label="operations.find(item => item.id === action).label + ' страницы'" />
+            </div>
+          </div>
+        </form>
+
+        <form v-else
           class="mt-7 rounded-2xl border border-default bg-default p-5 sm:p-7"
           @submit.prevent="submit"
         >
@@ -243,7 +444,7 @@ onMounted(async () => {
                 <span class="flex size-8 shrink-0 items-center justify-center rounded-full bg-elevated text-sm font-semibold ring-1 ring-default">1</span>
                 Основной документ
               </h2>
-              <p v-if="!sourceDocx" class="ml-11 mt-1 text-sm text-muted">Загрузите DOCX проекта</p>
+              <p class="ml-11 mt-1 text-sm text-muted">Подойдёт Word с КП или без них. Если текст заканчивается на 7-й странице, пустую 8-ю добавлять не нужно.</p>
 
               <div v-if="sourceDocx" class="mt-5 flex min-h-28 items-center justify-between gap-4 rounded-xl border border-default px-5 py-4">
                 <div class="flex min-w-0 items-center gap-4">
@@ -303,7 +504,7 @@ onMounted(async () => {
                     </p>
                   </div>
                 </div>
-                <UButton type="button" color="neutral" variant="ghost" icon="i-lucide-x" aria-label="Удалить сводную таблицу" @click="xlsxFile = undefined" />
+                <UButton type="button" color="neutral" variant="ghost" icon="i-lucide-x" aria-label="Удалить сводную таблицу" @click="xlsxFile = undefined; error = ''" />
               </div>
               <div v-else
                 class="mt-5 flex min-h-64 items-center justify-center rounded-xl border-2 border-dashed px-6 py-8 transition-colors"
@@ -319,10 +520,13 @@ onMounted(async () => {
                   </span>
                   <p class="mt-4 text-xl font-semibold text-highlighted">Перетащите XLSX сюда</p>
                   <UButton type="button" color="neutral" variant="outline" icon="i-lucide-file-spreadsheet" label="Выбрать файл" class="mt-4" @click="xlsxInput?.click()" />
-                  <p class="mt-4 text-sm text-muted">XLSX · альбомные страницы A3</p>
+                  <p class="mt-4 text-sm text-muted">XLSX · можно сохранить исходное оформление</p>
                 </div>
                 <input ref="xlsxInput" type="file" accept=".xlsx" class="sr-only" @change="selectXlsx($event.target.files); $event.target.value = ''">
               </div>
+              <UCheckbox v-if="xlsxFile" v-model="original" class="mt-4"
+                label="Сохранить оформление Excel"
+                :description="original ? 'Печать по настройкам книги, с её полями и колонтитулами. Проверьте область печати. Отдельная копия XLSX не создаётся.' : 'Автооформление для альбомного A3. Подготовленный XLSX можно будет скачать.'" />
             </section>
 
             <section class="border-t border-default pt-7 lg:col-span-2">
@@ -359,6 +563,16 @@ onMounted(async () => {
             </section>
           </div>
 
+          <p v-if="checking" role="status" class="mt-4 text-sm text-muted">Проверяю выбранные файлы перед отправкой…</p>
+          <UAlert v-if="fileErrors.length" class="mt-4" role="alert" title="Исправьте файлы до загрузки" color="error" variant="subtle">
+            <template #description>
+              <p v-for="message in fileErrors" :key="message" class="break-words">{{ message }}</p>
+            </template>
+          </UAlert>
+          <UAlert v-if="analysis.totals.sections > 1" class="mt-5" color="info" variant="subtle"
+            title="Полная сборка" description="Проверьте, что выбраны все папки и КП. Старые листы предложений в копии Word заменятся загруженными PDF. Исходный Word останется без изменений." />
+          <UAlert v-if="analysis.totals.sections === 1" class="mt-5" color="info" variant="subtle"
+            title="Выбран один раздел" description="Старые КП этого раздела заменятся целиком. Загрузите все его КП, даже если изменилось одно. Остальные разделы сохранятся, если они уже есть в Word." />
           <template v-if="hasSelection">
             <USeparator class="my-7" />
             <section>
@@ -404,14 +618,14 @@ onMounted(async () => {
                   </li>
                 </ul>
                 <p class="mt-2 text-xs text-dimmed">
-                  PDF читаются только из папки раздела; подпапки «арх», «архив», «Картинки» не используются.
+                  PDF читаются только из папки раздела. Подпапки «арх», «архив», «Картинки» не используются.
                 </p>
               </div>
             </div>
           </section>
 
           <UAlert
-            v-if="problems.length && (sourceDocx || xlsxFile || hasSelection || analysis.ignored.length || analysis.unnumbered.length || analysis.issues.length || !available)"
+            v-if="!checking && !fileErrors.length && problems.length && (sourceDocx || xlsxFile || hasSelection || analysis.ignored.length || analysis.unnumbered.length || analysis.issues.length || !available)"
             class="mt-6"
             color="error"
             variant="subtle"
@@ -480,8 +694,10 @@ onMounted(async () => {
           </svg>
           <span class="absolute inset-0 flex items-center justify-center text-2xl font-semibold text-highlighted">{{ progress }}%</span>
         </div>
-        <p class="mt-5 font-medium text-highlighted">{{ stageLabel }}</p>
-        <p class="mt-1 text-sm text-muted">Сборка идёт на сервере — не закрывайте вкладку.</p>
+        <p class="mt-5 font-medium text-highlighted" role="status">{{ stageLabel }}</p>
+        <UAlert v-for="notice in earlyWarnings" :key="notice" class="mx-auto mt-4 max-w-2xl text-left" role="status"
+          title="Обратите внимание перед выдачей КАЦ" :description="notice" color="warning" variant="subtle" />
+        <p class="mt-1 text-sm text-muted">Идёт обработка на сервере. Оставьте вкладку открытой.</p>
       </section>
 
       <section v-else class="mt-6 rounded-xl border border-default bg-default p-6">
@@ -491,10 +707,18 @@ onMounted(async () => {
           </span>
           <div class="min-w-0">
             <h2 class="text-lg font-semibold text-highlighted">Готово</h2>
-            <p class="text-sm text-muted">Разделов: {{ result.sections }} · страниц КП: {{ result.pages }}</p>
+            <p class="text-sm text-muted">{{ summary }}</p>
           </div>
         </div>
 
+        <UAlert v-if="result.warnings?.length" class="mt-4" color="warning" variant="subtle" icon="i-lucide-triangle-alert"
+          :title="'Проверьте нумерацию страниц · ' + result.warnings.length">
+          <template #description>
+            <ul class="max-h-44 space-y-2 overflow-auto">
+              <li v-for="warning in result.warnings" :key="warning">{{ warning }}</li>
+            </ul>
+          </template>
+        </UAlert>
         <ul class="mt-5 divide-y divide-default overflow-hidden rounded-lg border border-default">
           <li class="flex flex-wrap items-center gap-3 p-3">
             <span class="flex size-9 shrink-0 items-center justify-center rounded-lg bg-red-50 text-red-600">
@@ -505,7 +729,7 @@ onMounted(async () => {
               <p class="text-xs text-muted">PDF · готов к скачиванию</p>
             </div>
             <div class="flex gap-2">
-              <UButton size="sm" color="neutral" variant="outline" label="Открыть" @click="openPdf" />
+              <UButton size="sm" color="neutral" variant="outline" label="Открыть" @click="openPdf()" />
               <UButton size="sm" icon="i-lucide-download" label="Скачать" @click="download('pdf')" />
             </div>
           </li>
@@ -522,8 +746,8 @@ onMounted(async () => {
         </ul>
 
         <div class="mt-5 flex flex-wrap gap-2">
-          <UButton color="neutral" variant="outline" icon="i-lucide-files" label="Показать состав" @click="compositionOpen = true" />
-          <UButton color="neutral" variant="ghost" label="Собрать ещё" @click="reset" />
+          <UButton v-if="!editing" color="neutral" variant="outline" icon="i-lucide-files" label="Показать состав" @click="compositionOpen = true" />
+          <UButton color="neutral" variant="ghost" :label="editing ? 'Новая правка' : 'Собрать ещё'" @click="reset" />
         </div>
       </section>
 
@@ -533,17 +757,17 @@ onMounted(async () => {
             <div class="flex items-center gap-4 rounded-xl border border-default p-4">
               <span class="flex size-8 shrink-0 items-center justify-center rounded-full ring-1 ring-default">1</span>
               <span class="flex size-12 shrink-0 items-center justify-center rounded-xl border border-default"><UIcon name="i-lucide-file-text" class="size-6" /></span>
-              <div><h3 class="font-semibold text-highlighted">Загрузите основной документ</h3><p class="text-sm text-muted">Выберите один файл проекта в формате DOCX, не более 50 МБ.</p></div>
+              <div><h3 class="font-semibold text-highlighted">Загрузите основной документ</h3><p class="text-sm text-muted">Для первой сборки оставьте титульные листы, оглавление и текст. Пустую страницу в конце не добавляйте. Для повторной сборки загрузите заполненный Word. Вручную удалять старые КП не нужно.</p></div>
             </div>
             <div class="flex items-center gap-4 rounded-xl border border-default p-4">
               <span class="flex size-8 shrink-0 items-center justify-center rounded-full ring-1 ring-default">2</span>
               <span class="flex size-12 shrink-0 items-center justify-center rounded-xl border border-default"><UIcon name="i-lucide-file-spreadsheet" class="size-6" /></span>
-              <div><h3 class="font-semibold text-highlighted">Добавьте сводную таблицу, если она нужна</h3><p class="text-sm text-muted">Загрузите XLSX. Если в Word нет раздела для таблицы, КАЦ добавит его в конец документа перед прайс-листами. Страницы таблицы будут в альбомном формате A3.</p></div>
+              <div><h3 class="font-semibold text-highlighted">Добавьте сводную таблицу, если она нужна</h3><p class="text-sm text-muted">Выберите XLSX отдельно. Программа вставит таблицу перед прайс-листами. По умолчанию она настроит печать на альбомном A3. Для готовой книги включите «Сохранить оформление Excel». Проверьте её область печати и колонтитулы в предварительном просмотре.</p></div>
             </div>
             <div class="flex items-center gap-4 rounded-xl border border-default p-4">
               <span class="flex size-8 shrink-0 items-center justify-center rounded-full ring-1 ring-default">3</span>
               <span class="flex size-12 shrink-0 items-center justify-center rounded-xl border border-default"><UIcon name="i-lucide-folder-open" class="size-6" /></span>
-              <div><h3 class="font-semibold text-highlighted">Добавьте коммерческие предложения</h3><p class="text-sm text-muted">Выберите общую папку или несколько папок разделов с PDF-файлами.</p></div>
+              <div><h3 class="font-semibold text-highlighted">Добавьте коммерческие предложения</h3><p class="text-sm text-muted">Выберите папку проекта. Разделы и КП идут по возрастанию номера, страницы внутри каждого PDF сохраняют порядок.</p></div>
             </div>
           </div>
           <h3 class="mt-6 text-lg font-semibold text-highlighted">Требуемая структура папок</h3>
@@ -562,7 +786,15 @@ onMounted(async () => {
             <li>При полной пересборке страницы КП в рабочей копии Word заменяются страницами выбранных PDF.</li>
             <li>Разделы без PDF пропускаются и перечисляются отдельно.</li>
           </ul>
-          <p class="mt-4 text-sm text-muted">После сборки можно скачать готовый PDF. Если добавили сводную таблицу, также будет доступен подготовленный XLSX.</p>
+          <h3 class="mt-5 font-semibold">Если в Word уже есть приложения</h3>
+          <p class="mt-2 text-sm text-muted">Если разделителей нет и вы собираете документ впервые, программа добавит их сама. В заполненном Word у каждого раздела должен быть заголовок вида «ПРАЙС-ЛИСТЫ К РАЗДЕЛУ КАЦ №1» с разрывом раздела. За ним идут изображения КП или один пустой абзац. Не смешивайте заполненные и пустые блоки. Под заголовком сводной таблицы оставьте пустой абзац с разрывом раздела.</p>
+          <h3 class="mt-5 font-semibold">Когда появляются замечания</h3>
+          <p class="mt-2 text-sm text-muted">При выборе файлов проверяем названия, формат и пустые файлы. Сразу после загрузки Word сверяем его разделы с папками. До обработки страниц открываем все КП и проверяем печать Excel. Пропуски листов и номера в колонтитулах проверяем в итоговом PDF.</p>
+          <h3 class="mt-5 font-semibold">Как проверить нумерацию</h3>
+          <p class="mt-2 text-sm text-muted">В Word откройте нижний колонтитул. Вставьте автоматический номер страницы и выберите продолжение нумерации из предыдущего раздела. Если в результате есть замечание, откройте указанную страницу по счётчику PDF и сравните номер с соседними листами.</p>
+          <h3 class="mt-5 font-semibold">Что делать, если изменился один файл</h3>
+          <p class="mt-2 text-sm text-muted">Для замены раздела в Word загрузите его папку со всеми актуальными КП. Остальные разделы должны уже быть в DOCX. При загрузке нескольких разделов нужны все разделы, которые есть в Word.</p>
+          <p class="mt-2 text-sm text-muted">Откройте «Изменить существующий КАЦ» и загрузите заполненный Word или PDF. Откройте предпросмотр. Выберите КП из списка или укажите листы вручную. Чтобы заменить, удалить или добавить листы, выберите действие и нажмите кнопку внизу. Для добавления укажите, после какого листа вставить новый PDF. Проверьте колонтитулы и оглавление в результате.</p>
         </template>
       </UModal>
 

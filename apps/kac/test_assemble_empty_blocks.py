@@ -51,6 +51,20 @@ class EmptyOfferBlocksTest(unittest.TestCase):
             assemble.prepare_layout(doc, {1: "Сеть"}, False)
         self.assertEqual(xml.tostring(doc), before)
 
+    def test_single_rebuild_replaces_all_paragraphs_before_next_divider(self):
+        doc = document(None, None)
+        body = doc.find("w:body", assemble.NS)
+        following = xml.tostring(body[2])
+        assemble.populate_empty_block(body[1])
+        extra = xml.Element(assemble.qname("w", "p"))
+        assemble.populate_empty_block(extra)
+        body[1].addnext(extra)
+        layout = assemble.prepare_layout(doc, {1: "Первый"}, True)
+        self.assertEqual(list(layout), [1])
+        self.assertEqual(len(body), 5)
+        self.assertEqual(xml.tostring(body[2]), following)
+        self.assertIsNotNone(body[1].find("w:pPr/w:sectPr", assemble.NS))
+
     def test_full_and_single_section(self):
         for single in (False, True):
             with self.subTest(single=single):

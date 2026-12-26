@@ -14,7 +14,7 @@ from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 import pypdfium2 as pdfium
 from lxml import etree as xml
@@ -91,7 +91,7 @@ def find_dividers(document):
         if divider and paragraph.find("w:pPr/w:sectPr", NS) is not None:
             section = int(divider[1])
             if section in dividers:
-                raise ValueError(f"В Word два разделителя прайс-листов №{section}.")
+                raise ValueError(f"В Word два заголовка прайс-листов №{section}. Проверьте номера заголовков и оставьте один для каждой папки.")
             dividers[section] = paragraph
     return dividers
 
@@ -149,6 +149,16 @@ def populate_empty_block(block):
     return [run]
 
 
+def offer_runs(block, number):
+    if empty_offer_block(block):
+        return populate_empty_block(block)
+    try:
+        return block_runs(block)
+    except ValueError as error:
+        raise ValueError(f"Раздел №{number} в Word. {error} Оставьте после заголовка пустой абзац "
+                         "или рисунки с обтеканием «В тексте». Перенесите пояснения перед приложениями.") from error
+
+
 def new_divider(template, section, title):
     divider = deepcopy(template)
     run = deepcopy(divider.find("w:r", NS))
@@ -174,25 +184,27 @@ def continue_duplicate_numbering(divider):
         del numbering.attrib[start]
 
 
-def normalize_price_list_appendix(first, titles):
+def normalize_price_list_appendix(first, titles, *, stop=None):
     """Convert manually paginated offer sheets in the working copy to one block per heading."""
     body = first.getparent()
-    appendix = list(body)[body.index(first):-1]
+    boundary = stop if stop is not None else body[-1]
+    appendix = list(body)[body.index(first):body.index(boundary)]
     headings = {}
+    number = int(DIVIDER.match(paragraph_text(first))[1])
     for paragraph in appendix:
         if paragraph.tag != qname("w", "p"):
-            raise ValueError("В приложении КП встретилась таблица или другой отдельный объект.")
+            raise ValueError(f"В разделе №{number} после заголовка КП есть таблица или другой объект. Перенесите его перед приложениями, чтобы он сохранился.")
         text = paragraph_text(paragraph)
         heading = DIVIDER.match(text)
         punctuation_with_picture = text == "." and paragraph.find(".//w:drawing", NS) is not None
         if text and not heading and not punctuation_with_picture:
-            raise ValueError("В приложении КП есть текст вне разделителя. Сборка остановлена для его сохранения.")
+            raise ValueError(f"В разделе №{number} есть текст вне разделителя — «{text[:70]}». Перенесите его перед приложениями. Сборка остановлена, чтобы сохранить текст.")
         # Only replace ordinary picture runs, page breaks and empty paragraphs.
         for child in paragraph:
             if child.tag in {qname("w", tag) for tag in ("pPr", "bookmarkStart", "bookmarkEnd")}:
                 continue
             if child.tag != qname("w", "r"):
-                raise ValueError("В приложении КП есть неподдерживаемая разметка абзаца.")
+                raise ValueError(f"В разделе №{number} не удалось отделить КП от другого содержимого. Оставьте под заголовком только изображения КП в режиме «В тексте» или пустой абзац.")
             for item in child:
                 if item.tag in {qname("w", tag) for tag in ("rPr", "t", "br", "lastRenderedPageBreak")}:
                     continue
@@ -201,7 +213,7 @@ def normalize_price_list_appendix(first, titles):
                     NS,
                 ) is not None:
                     continue
-                raise ValueError("В приложении КП есть объект, который нельзя заменить страницей предложения.")
+                raise ValueError(f"В разделе №{number} найден объект, который нельзя безопасно заменить. Проверьте обтекание рисунков в Word и выберите «В тексте».")
         if heading:
             number = int(heading[1])
             if number in headings or number not in titles:
@@ -222,8 +234,14 @@ def normalize_price_list_appendix(first, titles):
         style = first.find("w:pPr/w:pStyle", NS)
         if style is not None and props.find("w:pStyle", NS) is None:
             props.insert(0, deepcopy(style))
-        body[-1].addprevious(heading)
-        body[-1].addprevious(xml.Element(qname("w", "p")))
+        boundary.addprevious(heading)
+        block = xml.Element(qname("w", "p"))
+        if stop is not None and stop.tag != qname("w", "sectPr"):
+            # Preserve the section boundary before the next, untouched divider.
+            end = next((p.find("w:pPr/w:sectPr", NS) for p in reversed(appendix)
+                        if p.find("w:pPr/w:sectPr", NS) is not None), None)
+            attach_section(block, deepcopy(end))
+        boundary.addprevious(block)
     return headings
 
 
@@ -317,18 +335,27 @@ def prepare_layout(document, titles, single):
     if single:
         number = next(iter(titles))
         if number not in dividers:
-            raise ValueError(f"В Word нет разделителя прайс-листов №{number}.")
+            raise ValueError(f"В Word нет разделителя прайс-листов №{number}. Сверьте номер папки с заголовком раздела и проверьте разрыв раздела в Word.")
         divider = dividers[number]
         if divider is next(iter(dividers.values())):
             continue_duplicate_numbering(divider)
+        boundary = next((node for node in divider.itersiblings()
+                         if node in dividers.values() or node.tag == qname("w", "sectPr")), None)
         block = divider.getnext()
-        runs = populate_empty_block(block) if empty_offer_block(block) else block_runs(block)
+        if boundary is None:
+            raise ValueError(f"В Word не найден конец раздела №{number}. Проверьте разрывы разделов.")
+        if block is boundary or block.getnext() is not boundary:
+            normalize_price_list_appendix(divider, titles, stop=boundary)
+            block = divider.getnext()
+        if boundary.tag != qname("w", "sectPr") and block.find("w:pPr/w:sectPr", NS) is None:
+            attach_section(block, deepcopy(divider.find("w:pPr/w:sectPr", NS)))
+        runs = offer_runs(block, number)
         return {number: (block, runs)}
     if not dividers:
         raise ValueError("В Word нужен хотя бы один оформленный разделитель прайс-листов.")
     missing = sorted(dividers.keys() - titles.keys())
     if missing:
-        raise ValueError(f"Для существующих блоков Word нет исходных PDF в разделах {missing}.")
+        raise ValueError(f"В Word есть разделы {missing}, для которых не загружены КП. Добавьте их папки или выберите только один раздел для замены.")
     body = document.find("w:body", NS)
     tail = body[-1]
     first = next(iter(dividers.values()))
@@ -346,9 +373,9 @@ def prepare_layout(document, titles, single):
     existing_runs = {}
     empty = [number for number, (_, block) in pairs.items() if empty_offer_block(block)]
     if empty and len(empty) != len(pairs):
-        raise ValueError("Пустые блоки КП нельзя смешивать с оформленными блоками.")
+        raise ValueError(f"В Word нет КП в разделах {empty}, а в остальных они уже вставлены. Используйте Word без приложений или документ со всеми КП.")
     for number, (divider, block) in pairs.items():
-        existing_runs[number] = populate_empty_block(block) if empty_offer_block(block) else block_runs(block)
+        existing_runs[number] = offer_runs(block, number)
         body.remove(divider)
         body.remove(block)
 
@@ -415,7 +442,7 @@ def render_offers(offers, png_folder):
                         image.convert("RGB").save(target, quality=95, subsampling=0, dpi=(350, 350))
                     rows.append((offer.name, index + 1, target))
         except Exception as error:
-            raise ValueError(f"Не удалось подготовить «{offer.name}»: {error}") from error
+            raise ValueError(f"Не удалось прочитать «{offer.name}». Проверьте, что PDF открывается без пароля и все страницы видны. Попробуйте сохранить его заново.") from error
     return rows
 
 
@@ -991,6 +1018,96 @@ def set_black_text(element):
     color.set(qname("w", "val"), "000000")
 
 
+def replace_sheet(writer, target, source):
+    """Retain the destination reference used by bookmarks and internal links."""
+    from pypdf.generic import NameObject
+
+    replacement = source.clone(writer, ignore_fields=["/Parent", "/StructParents"])
+    parent = target.raw_get("/Parent")
+    target.clear()
+    target.update(replacement)
+    target[NameObject("/Parent")] = parent
+    for annotation in (target["/Annots"] if "/Annots" in target else []):
+        annotation.get_object()[NameObject("/P")] = target.indirect_reference
+
+
+def edit_pdf(folder, action, pages, *, label="", notices=None):
+    from contextlib import ExitStack
+    from pypdf import PdfReader, PdfWriter
+
+    if action not in ("replace", "delete", "insert"):
+        raise ValueError("Выберите замену или удаление страниц.")
+    first, *end = map(int, pages.split("-"))
+    last = end[0] if end else first
+    with ExitStack() as stack:
+        def read(name, label):
+            try:
+                reader = PdfReader(stack.enter_context((folder / name).open("rb")))
+                if reader.is_encrypted or not len(reader.pages):
+                    raise ValueError
+                return reader
+            except Exception as error:
+                raise ValueError(f"{label} не удалось открыть. Выберите PDF со страницами без защиты паролем.") from error
+
+        book = read("book.pdf", "Готовый КАЦ")
+        total = len(book.pages)
+        if not 1 <= first <= last <= total:
+            raise ValueError(f"В КАЦ {total} стр. Укажите страницы от 1 до {total} в порядке возрастания.")
+        if action == "insert":
+            if last != first:
+                raise ValueError("Для вставки укажите одну страницу, после которой добавить новые листы.")
+            first += 1
+        removed = last - first + 1
+        replacement = read("replacement.pdf", "Файл замены") if action != "delete" else None
+        added = len(replacement.pages) if replacement else 0
+        count = total - removed + added
+        if not count:
+            raise ValueError("Вы выбрали все страницы для удаления. Оставьте хотя бы одну страницу КАЦ.")
+        writer = PdfWriter()
+        kept = list(range(first - 1 + min(added, removed))) + list(range(last, total))
+        writer.append(book, pages=kept)
+        if replacement:
+            for index in range(min(added, removed)):
+                replace_sheet(writer, writer.pages[first - 1 + index], replacement.pages[index])
+            if added > removed:
+                writer.merge(last, replacement, pages=(removed, added), import_outline=False)
+        from revision import plan_revision
+        changes = plan_revision(folder / "book.pdf", book, writer, first, last, added, label, notices)
+        writer.compress_identical_objects(remove_duplicates=False, remove_unreferenced=True)
+        output = folder / "result.pdf"
+        with output.open("wb") as stream:
+            writer.write(stream)
+        if changes:
+            from revision import apply_numbers
+            apply_numbers(output, changes, notices)
+        if len(PdfReader(output).pages) != count:
+            raise ValueError("Число страниц после правки отличается от ожидаемого. Проверьте диапазон и новый PDF.")
+        return count, removed, added
+
+
+def verify_numbers(pages, sections):
+    # A consistent offset can disambiguate visible numbers, but cannot prove a missing number.
+    offsets = {p["printed"] - p["physical"] for p in pages if p.get("printed") is not None}
+    warnings = []
+    for item in pages:
+        if item.get("repaired"):
+            warnings.append(f"Страница PDF {item['physical']}. По соседним листам восстановлен номер {item['printed']}. Проверьте его перед выдачей.")
+        if item.get("printed") is not None:
+            continue
+        physical = item["physical"]
+        numbers = item.get("numbers", [])
+        if len(offsets) == 1 and physical + next(iter(offsets)) in numbers:
+            item["printed"] = physical + next(iter(offsets))
+            continue
+        offer, number, _ = sections[item["section"]][item["index"] - 1]
+        reason = ("внизу страницы не удалось прочитать отдельный номер" if not numbers
+                  else "внизу страницы несколько чисел (" + ", ".join(map(str, numbers[:5])) + ")")
+        warnings.append(f"Страница PDF {physical}, раздел {item['section']}, «{offer}», стр. {number} — {reason}. "
+                        "Проверьте номер в готовом PDF и поле номера страницы в нижнем колонтитуле Word.")
+        item["printed"] = None
+    return warnings
+
+
 def export(docx, pdf, report):
     if sys.platform == "linux":
         subprocess.run([
@@ -1002,13 +1119,17 @@ def export(docx, pdf, report):
         with pdfium.PdfDocument(pdf) as exported:
             for item in pages:
                 with closing(exported[item["physical"] - 1]) as page, closing(page.get_textpage()) as text:
-                    footer = text.get_text_bounded(
-                        left=page.get_width() * 0.55, bottom=0, right=page.get_width(), top=58,
-                    )
-                numbers = re.findall(r"(?m)^\s*(\d+)\s*$", footer)
-                if len(numbers) != 1:
-                    raise ValueError(f"Не найден однозначный номер на листе PDF {item['physical']}.")
-                item["printed"] = int(numbers[0])
+                    numbers = []
+                    for left in (page.get_width() * 0.55, 0):
+                        footer = text.get_text_bounded(left=left, bottom=0, right=page.get_width(), top=58)
+                        numbers = [int(n) for n in re.findall(r"(?m)^\s*(\d{1,6})\s*$", footer)]
+                        if numbers:
+                            break
+                item["numbers"] = numbers
+                if len(numbers) == 1:
+                    item["printed"] = numbers[0]
+        from revision import restore_missing
+        restore_missing(pdf, pages)
         return pages
     command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File",
                str(Path(__file__).with_name("export-word.ps1")),
@@ -1017,14 +1138,14 @@ def export(docx, pdf, report):
     return json.loads(report.read_text(encoding="utf-8-sig"))
 
 
-def tagged_offer_pages(pdf, *, summary=False):
+def tagged_offer_pages(pdf, *, summary=False, names=False):
     from pypdf import PdfReader
     from pypdf.generic import ArrayObject, DictionaryObject
 
     reader = PdfReader(pdf)
     structure = reader.root_object.get("/StructTreeRoot")
     if structure is None:
-        raise ValueError("В PDF отсутствуют метки страниц КП.")
+        raise ValueError("В итоговом PDF не найдены метки страниц КП. Проверьте разделители и встроенные изображения в Word.")
 
     def visit(ref, page=None):
         node = ref.get_object()
@@ -1040,30 +1161,36 @@ def tagged_offer_pages(pdf, *, summary=False):
                 if physical is None or physical < 0:
                     raise ValueError("Не удалось определить страницу изображения КП в PDF.")
                 section, index = (0, int(marker[1])) if summary else map(int, marker.groups())
-                yield {"section": section, "index": index, "physical": physical + 1}
+                item = {"section": section, "index": index, "physical": physical + 1}
+                if names:
+                    item["name"] = re.sub(r"\s+— стр\. \d+$", "", str(node["/Alt"])[marker.end():])
+                yield item
             if "/K" in node:
                 yield from visit(node.get("/K"), page)
 
     return sorted(visit(structure), key=lambda item: (item["physical"], item["section"], item["index"]))
 
 
-def restore_vector_summary(pdf, summary_pdf):
+def restore_vector_summary(pdf, summary_pdf, *, original=False):
     """Keep Writer's page references and use Calc's original page contents."""
     from pypdf import PdfReader, PdfWriter
     from pypdf.generic import NameObject
 
     slots = tagged_offer_pages(pdf, summary=True)
-    with summary_pdf.open("rb") as source, pdf.open("rb") as original:
+    with summary_pdf.open("rb") as source, pdf.open("rb") as original_stream:
         summary = PdfReader(source)
         physical = [slot["physical"] for slot in slots]
         if ([slot["index"] for slot in slots] != list(range(1, len(summary.pages) + 1))
                 or len(physical) != len(set(physical))):
             raise ValueError("Не удалось сопоставить страницы сводной таблицы с итоговым PDF.")
-        writer = PdfWriter(clone_from=original)
-        original.seek(0)
-        writer_export = PdfReader(original)
+        writer = PdfWriter(clone_from=original_stream)
+        original_stream.seek(0)
+        writer_export = PdfReader(original_stream)
         for slot, sheet in zip(slots, summary.pages, strict=True):
             page = writer.pages[slot["physical"] - 1]
+            if original:
+                replace_sheet(writer, page, sheet)
+                continue
             if any(abs(float(a) - float(b)) > 3 for a, b in zip(page.mediabox, sheet.mediabox)):
                 raise ValueError("Размер страницы сводной таблицы в итоговом PDF отличается от A3.")
             page.replace_contents(None)
@@ -1077,7 +1204,7 @@ def restore_vector_summary(pdf, summary_pdf):
     pdf.with_suffix(".vector.pdf").replace(pdf)
 
 
-def check_pagination(sections, report):
+def check_pagination(sections, report, warnings):
     pages = [page for page in report if page["section"] in sections]
     expected = [(number, index) for number, rows in sections.items()
                 for index in range(1, len(rows) + 1)]
@@ -1088,14 +1215,22 @@ def check_pagination(sections, report):
         detail = f" Первое расхождение (раздел, лист КП): {mismatch[0]} → {mismatch[1]}." if mismatch else ""
         raise ValueError(f"Страницы КП не соответствуют списку исходников: "
                          f"ожидалось {len(expected)}, найдено {len(actual)}.{detail}")
+    warnings.extend(verify_numbers(pages, sections))
+    previous = None
+    for item in pages:
+        if item["printed"] is None:
+            continue
+        if previous and item["printed"] - previous["printed"] != item["physical"] - previous["physical"]:
+            raise ValueError(f"Сбой нумерации на странице PDF {item['physical']} в разделе {item['section']}. "
+                             f"На странице {previous['physical']} напечатано {previous['printed']}, "
+                             f"здесь — {item['printed']}. Проверьте в Word продолжение нумерации после разрыва раздела.")
+        previous = item
     for current, following in zip(pages, pages[1:]):
         step = 1 if following["section"] == current["section"] else 2
-        if any(following[key] - current[key] != step for key in ("physical", "printed")):
-            raise ValueError(
-                f"Нарушен порядок листов у раздела {following['section']}. "
-                f"Страницы PDF {current['physical']} → {following['physical']}, "
-                f"номера листов {current['printed']} → {following['printed']}."
-            )
+        if following["physical"] - current["physical"] != step:
+            raise ValueError(f"Нарушен порядок листов у раздела {following['section']}. "
+                             f"Страницы PDF {current['physical']} → {following['physical']}. "
+                             "Проверьте лишние пустые листы и разрывы разделов в Word.")
     return pages
 
 
@@ -1132,20 +1267,21 @@ def align_summary_tables(pdf, work):
     aligned.replace(pdf)
 
 
-def render_summary(workbook, work, prepared=None):
+def render_summary(workbook, work, prepared=None, *, original=False):
     if sys.platform != "linux":
         raise ValueError("Вставка XLSX поддерживается обработчиком КАЦ на Linux с LibreOffice Calc.")
     pdf = work / "summary.pdf"
     subprocess.run([
         "/usr/bin/python3", str(Path(__file__).with_name("export-libreoffice.py")),
-        str(workbook), str(pdf), str(work), *([str(prepared)] if prepared else []),
+        str(workbook), str(pdf), str(work), *(["--original-xlsx"] if original else [str(prepared)] if prepared else []),
     ], check=True, timeout=300)
-    align_summary_tables(pdf, work)
-    if prepared:
+    if not original:
+        align_summary_tables(pdf, work)
+    if prepared and not original:
         # Calc writes explicit heights with customHeight=false. Excel can then
         # recalculate them on open and lose the extra space.
         fixed = work / "fixed-summary.xlsx"
-        with ZipFile(workbook) as original, ZipFile(prepared) as source, ZipFile(fixed, "w", ZIP_DEFLATED) as target:
+        with ZipFile(workbook) as input_book, ZipFile(prepared) as source, ZipFile(fixed, "w", ZIP_DEFLATED) as target:
             names = xml.fromstring(source.read("xl/workbook.xml"))
             header_rows = {}
             for name in names.findall(".//{*}definedName"):
@@ -1160,8 +1296,8 @@ def render_summary(workbook, work, prepared=None):
                     index = int(re.search(r"sheet(\d+)", item.filename)[1])
                     header = header_rows.get(index, 14)
                     original_heights = {}
-                    if item.filename in original.namelist():
-                        original_sheet = xml.fromstring(original.read(item.filename))
+                    if item.filename in input_book.namelist():
+                        original_sheet = xml.fromstring(input_book.read(item.filename))
                         original_heights = {row.get("r"): float(row.get("ht"))
                                             for row in original_sheet.findall("./{*}sheetData/{*}row")
                                             if row.get("ht") is not None}
@@ -1180,6 +1316,13 @@ def render_summary(workbook, work, prepared=None):
         if not 1 <= len(document) <= 250:
             raise ValueError("Сводная таблица должна занимать от 1 до 250 страниц.")
         for index, page in enumerate(document):
+            if original:
+                # The final PDF gets the full Calc page. Word only needs a tagged slot for pagination.
+                png = work / f"summary-{index + 1}.png"
+                with closing(page), closing(page.render(scale=0.25)) as bitmap:
+                    bitmap.to_pil().save(png)
+                pages.append(png)
+                continue
             with closing(page), closing(page.render(scale=3, crop=(
                 9 * 72 / 25.4, 14 * 72 / 25.4, 14 * 72 / 25.4, 14 * 72 / 25.4,
             ))) as bitmap:
@@ -1192,7 +1335,73 @@ def render_summary(workbook, work, prepared=None):
     return pages
 
 
-def assemble(source, folder, output, *, approve, workbook=None):
+def check_office(path, titles=None, single=False, *, summary=False):
+    """Check only the XML structure. Do not render or extract embedded images."""
+    word = path.suffix.lower() == ".docx"
+    label = "Word" if word else "Excel"
+    try:
+        with ZipFile(path) as archive:
+            document = xml.fromstring(archive.read(DOCUMENT if word else "xl/workbook.xml"))
+            if not word:
+                sheets = document.findall("./{*}sheets/{*}sheet")
+                if not any(sheet.get("state", "visible") == "visible" for sheet in sheets):
+                    raise ValueError("В Excel нет видимых листов. Покажите лист со сводной таблицей и сохраните книгу.")
+                return []
+            for part in (CONTENT_TYPES, RELATIONSHIPS):
+                xml.fromstring(archive.read(part))
+            if document.find("w:body", NS) is None:
+                raise ValueError("Не удалось прочитать текст Word. Сохраните файл как новый DOCX.")
+            if titles:
+                layout = prepare_layout(document, titles, single)
+                if sys.platform == "linux":
+                    for number, (block, _) in layout.items():
+                        try:
+                            page_size(offer_section(block))
+                        except (TypeError, ValueError) as error:
+                            raise ValueError(f"В Word не определён формат страницы раздела №{number}. "
+                                             "Задайте размер бумаги и проверьте разрыв раздела.") from error
+            if summary:
+                headings = [p for p in document.findall("w:body/w:p", NS)
+                            if paragraph_text(p).casefold() == "сводная таблица результатов конъюнктурного анализа"
+                            and p.find("w:pPr/w:sectPr", NS) is not None]
+                if len(headings) > 1:
+                    raise ValueError("В Word несколько заголовков сводной таблицы. Оставьте один раздел для вставки Excel.")
+            for part in archive.namelist():
+                if not re.fullmatch(r"word/footer[^/]*\.xml", part):
+                    continue
+                footer = xml.fromstring(archive.read(part))
+                fields = footer.xpath(".//w:instrText/text() | .//w:fldSimple/@w:instr", namespaces=NS)
+                if re.search(r"\bPAGE\b", "".join(fields), re.I):
+                    return []
+            return ["В нижних колонтитулах Word не найден автоматический номер страницы. "
+                    "Проверьте нумерацию. В Word её можно добавить через «Вставка → Номер страницы»."]
+    except (OSError, KeyError, BadZipFile, xml.XMLSyntaxError, RuntimeError) as error:
+        raise ValueError(f"Не удалось прочитать файл {label}. Откройте его в {label}, "
+                         f"снимите защиту паролем и сохраните новую копию {path.suffix.upper()}.") from error
+
+
+def check_pdfs(source_sections):
+    errors = []
+    for section, (_, offers) in source_sections.items():
+        for offer in offers:
+            try:
+                with pdfium.PdfDocument(offer) as pdf:
+                    if not len(pdf):
+                        raise ValueError("нет страниц")
+                    for page in pdf:
+                        with closing(page):
+                            if min(page.get_size()) <= 0:
+                                raise ValueError("неверный размер страницы")
+            except (OSError, ValueError, pdfium.PdfiumError) as error:
+                reason = "нужен пароль" if "password" in str(error).lower() else "не удалось открыть все страницы"
+                errors.append(f"Раздел №{section}, «{offer.name}» — {reason}.")
+    if errors:
+        remaining = f" Ещё файлов с ошибками: {len(errors)-8}." if len(errors) > 8 else ""
+        raise ValueError(" ".join(errors[:8]) + remaining +
+                         " Откройте эти PDF и сохраните их заново без защиты. Обработка страниц КП ещё не началась.")
+
+
+def assemble(source, folder, output, *, approve, workbook=None, original=False):
     if source.suffix.lower() != ".docx" or not source.is_file():
         raise ValueError("Укажите существующий основной файл DOCX.")
     single, source_sections, empty = find_sections(folder)
@@ -1200,12 +1409,22 @@ def assemble(source, folder, output, *, approve, workbook=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         raise ValueError(f"Папка результата уже существует: {output}")
-    with ZipFile(source) as archive:
-        prepare_layout(xml.fromstring(archive.read(DOCUMENT)), titles, single)
+    print("KAC:preflight", flush=True)
+    preliminary = check_office(source, titles, single, summary=bool(workbook))
+    for notice in preliminary:
+        print("KAC:notice " + notice, flush=True)
+    if workbook:
+        check_office(workbook)
+    check_pdfs(source_sections)
     with TemporaryDirectory(dir=output.parent, prefix=".kac-") as temporary:
         work = Path(temporary)
         result = work / "result"
         result.mkdir()
+        if workbook:
+            print("KAC:spreadsheet", flush=True)
+        summary_pages = render_summary(workbook, work, result / "summary.xlsx", original=original) if workbook else []
+        summary_title = (work / "summary-title.txt").read_text(encoding="utf-8") if summary_pages and not original else ""
+        print("KAC:rendering", flush=True)
         sections = {}
         png_root = result / "Картинки"
         png_root.mkdir()
@@ -1223,14 +1442,17 @@ def assemble(source, folder, output, *, approve, workbook=None):
         name = f"КАЦ — раздел {next(iter(sections))}" if single else "КАЦ — полный комплект"
         docx = result / f"{name}.docx"
         pdf = docx.with_suffix(".pdf")
-        summary_pages = render_summary(workbook, work, result / "summary.xlsx") if workbook else []
-        summary_title = (work / "summary-title.txt").read_text(encoding="utf-8") if summary_pages else ""
         write_document(source, docx, titles, sections, single, summary_pages, summary_title)
         print("Обновление оглавления и экспорт PDF…")
-        pages = check_pagination(sections, export(docx, pdf, work / "pages.json"))
+        warnings = []
+        pages = check_pagination(sections, export(docx, pdf, work / "pages.json"), warnings)
+        if warnings:
+            (result / "warnings.json").write_text(json.dumps(warnings, ensure_ascii=False), encoding="utf-8")
+            for warning in warnings:
+                print(warning)
         rows = [row for section_rows in sections.values() for row in section_rows]
         if summary_pages:
-            restore_vector_summary(pdf, work / "summary.pdf")
+            restore_vector_summary(pdf, work / "summary.pdf", original=original)
         with pdfium.PdfDocument(pdf) as exported:
             if len(exported) < pages[-1]["physical"]:
                 raise ValueError("В PDF отсутствуют страницы из отчёта экспорта.")
@@ -1254,6 +1476,7 @@ def main():
     parser.add_argument("docx", type=Path, nargs="?")
     parser.add_argument("folder", type=Path, nargs="?", help="Папка прайс-листов или одного раздела")
     parser.add_argument("-o", "--output", type=Path, help="Новая папка результата")
+    parser.add_argument("--original-xlsx", action="store_true", help="Сохранить настройки печати исходной книги")
     parser.add_argument("--xlsx", type=Path, help="Книга сводной таблицы")
     parser.add_argument("-y", "--yes", action="store_true", help="Собрать показанный список без подтверждения")
     args = parser.parse_args()
@@ -1262,8 +1485,15 @@ def main():
         folder = args.folder or Path(input("Путь к папке прайс-листов или раздела: ").strip().strip('"'))
         output = args.output or Path(input("Путь к новой папке результата: ").strip().strip('"'))
         assemble(docx.resolve(), folder.resolve(), output.resolve(), approve=args.yes,
-                 workbook=args.xlsx.resolve() if args.xlsx else None)
-    except (OSError, ValueError, subprocess.SubprocessError, EOFError) as error:
+                 workbook=args.xlsx.resolve() if args.xlsx else None, original=args.original_xlsx)
+    except (KeyError, xml.XMLSyntaxError, BadZipFile):
+        print("Ошибка: Не удалось прочитать структуру DOCX или XLSX. Откройте документы в Office и сохраните новые копии без пароля.", file=sys.stderr)
+        return 1
+    except subprocess.SubprocessError as error:
+        kind = "таблицу Excel" if ".xlsx" in str(error) else "документ Word"
+        print(f"Ошибка: Не удалось перевести {kind} в PDF. Проверьте открытие и предварительный просмотр печати исходника.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, EOFError) as error:
         print(f"Ошибка: {error}", file=sys.stderr)
         return 1
     return 0

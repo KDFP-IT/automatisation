@@ -57,6 +57,22 @@ class UploadTest(unittest.TestCase):
             self.assertEqual(self.client.post(self.url + "/finish").status_code, 202)
         self.submit.assert_called_once()
 
+    def test_preview_is_private_and_deletion_reuses_owner_copy(self):
+        response = self.client.post("/kac/api/uploads", json={"files": 1, "action": "inspect"})
+        key = response.json["id"]
+        self.url = f"/kac/api/uploads/{key}"
+        self.assertEqual(self.chunk(0, 0, 3, "book", "test.docx", b"doc").status_code, 200)
+        self.assertEqual(self.client.post(self.url + "/finish").status_code, 202)
+        (self.root / key / "book.pdf").write_bytes(b"preview")
+        worker, *args = self.submit.call_args.args
+        with patch("revision.inspect_book", return_value={"pages": 3, "offers": [], "word": True}):
+            worker(*args)
+        data = {"action": "delete", "pages": "2", "files": 0, "revision": key}
+        self.assertEqual(self.other.post("/kac/api/uploads", json=data).status_code, 404)
+        response = self.client.post("/kac/api/uploads", json=data)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual((self.root / response.json["id"] / "book.pdf").read_bytes(), b"preview")
+
     def test_more_than_500_offers(self):
         self.start(502)
         self.assertEqual(self.chunk(0, 0, 3, "docx", "смета.docx", b"doc").status_code, 200)

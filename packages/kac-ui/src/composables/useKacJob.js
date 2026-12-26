@@ -30,14 +30,16 @@ async function postPart(url, body) {
   }
 }
 
-async function upload(docx, xlsx, offers, onProgress) {
+async function upload({ docx, xlsx, offers = [], original = false, action = 'assemble', pages = '', book, replacement, revision, sections }, onProgress, onWarnings) {
   const files = offers.map(({ file, path }) => ({ file, path, kind: 'offer' }))
   if (xlsx) files.unshift({ file: xlsx, path: xlsx.name, kind: 'xlsx' })
   if (docx) files.unshift({ file: docx, path: docx.name, kind: 'docx' })
+  if (book) files.push({ file: book, kind: 'book', path: book.name })
+  if (replacement) files.push({ file: replacement, kind: 'replacement', path: replacement.name })
   const total = files.reduce((sum, entry) => sum + entry.file.size, 0)
   const { id } = await request(`${api}/uploads`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ files: files.length })
+    body: JSON.stringify({ files: files.length, original, action, pages, revision, sections, workbook: Boolean(xlsx) })
   })
   const base = `${api}/uploads/${id}`
   let sent = 0
@@ -51,7 +53,8 @@ async function upload(docx, xlsx, offers, onProgress) {
       body.append('offset', String(offset))
       body.append('total', String(file.size))
       body.append('chunk', chunk, path)
-      await postPart(`${base}/chunk`, body)
+      const part = await postPart(`${base}/chunk`, body)
+      if (part.warnings?.length) onWarnings(part.warnings)
       offset += chunk.size
       sent += chunk.size
       onProgress(total ? sent / total : 1)
@@ -69,16 +72,18 @@ export function useKacJob() {
   const progress = ref(0)
   const stage = ref('')
   const job = ref(null)
+  const earlyWarnings = ref([])
 
-  async function run({ docx, xlsx, offers }) {
+  async function run(options) {
     busy.value = true
     progress.value = 0
     stage.value = 'upload'
     job.value = null
+    earlyWarnings.value = []
     try {
-      const { id } = await upload(docx, xlsx, offers, fraction => {
+      const { id } = await upload(options, fraction => {
         progress.value = Math.round(fraction * 15)
-      })
+      }, warnings => { earlyWarnings.value = warnings })
       stage.value = 'queued'
       progress.value = Math.max(progress.value, 15)
       let current = { status: 'queued', progress: 0.15 }
@@ -86,6 +91,7 @@ export function useKacJob() {
         await pause(1200)
         current = await request(`${api}/jobs/${id}`)
         if (current.status === 'error') throw new Error(current.error)
+        if (current.warnings?.length) earlyWarnings.value = current.warnings
         job.value = current
         stage.value = current.stage ?? (current.status === 'queued' ? 'queued' : 'rendering')
         progress.value = Math.max(progress.value, Math.min(99, Math.round((current.progress ?? 0.15) * 100)))
@@ -98,5 +104,5 @@ export function useKacJob() {
     }
   }
 
-  return { busy, progress, stage, job, run }
+  return { busy, progress, stage, job, run, earlyWarnings }
 }
