@@ -84,3 +84,9 @@ test('reports a section skipped when its PDFs live only in a subfolder', () => {
   assert.equal(result.totals.sections, 1)
   assert.deepEqual(result.skipped, [{ number: 7, folder: 'Проект/Раздел 7 - Земполотно', nested: ['арх'] }])
 })
+
+test('accepts a PDF with just an offer number before the extension', () => {
+  const result = analyse([entry('Раздел 1 - Тест/КП 1.1.pdf')])
+  assert.equal(result.totals.pdfs, 1)
+  assert.deepEqual(result.unnumbered, [])
+})

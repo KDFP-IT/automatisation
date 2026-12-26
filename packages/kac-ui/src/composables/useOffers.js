@@ -61,7 +61,7 @@ export function analyse(files) {
     const title = parent[2]
     const folder = parts[parts.length - 2]
     const folderKey = parts.slice(0, -1).join('/')
-    const offer = name.match(OFFER)
+    const offer = name.slice(0, -4).match(OFFER)
     if (!offer) {
       result.unnumbered.push({ path: entry.path, message: `В разделе ${number} файл «${name}» не начинается с номера КП (например, «КП 1.1»).` })
       continue

@@ -75,7 +75,7 @@ def export_spreadsheet(document, pdf, prepared, work):
         document.storeToURL(prepared.as_uri(), (prop("FilterName", "Calc MS Excel 2007 XML"),))
 
 
-def export(source, pdf, work, prepared=None):
+def export(source, pdf, work, prepared=None, *, original=False):
     pipe = f"portal-kac-{uuid4().hex}"
     profile = (work / "office-profile").as_uri()
     process = subprocess.Popen([
@@ -109,7 +109,10 @@ def export(source, pdf, work, prepared=None):
         if document is None:
             raise RuntimeError("LibreOffice could not open the source document")
         if source.suffix.lower() == ".xlsx":
-            export_spreadsheet(document, pdf, prepared, work)
+            if original:
+                document.storeToURL(pdf.as_uri(), (prop("FilterName", "calc_pdf_Export"),))
+            else:
+                export_spreadsheet(document, pdf, prepared, work)
             return
         indexes = document.getDocumentIndexes()
         families = document.getStyleFamilies()
@@ -146,4 +149,8 @@ def export(source, pdf, work, prepared=None):
 
 
 if __name__ == "__main__":
-    export(*(Path(value).resolve() for value in sys.argv[1:]))
+    args = sys.argv[1:]
+    original = args[-1] == "--original-xlsx"
+    if original:
+        args.pop()
+    export(*(Path(value).resolve() for value in args), original=original)

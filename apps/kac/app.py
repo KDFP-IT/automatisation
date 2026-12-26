@@ -100,7 +100,7 @@ def create_kac_app():
         root.mkdir(parents=True, exist_ok=True)
         Thread(target=janitor, daemon=True, name="kac-cleanup").start()
 
-    def run_job(key, sections):
+    def run_job(key, sections, original=False):
         folder = root / key
         covered = len(sections)
         with lock:
@@ -114,6 +114,8 @@ def create_kac_app():
                 offers /= next(iter(sections.values()))
             workbook = folder / "summary.xlsx"
             workbook_args = ["--xlsx", str(workbook)] if workbook.is_file() else []
+            if workbook_args and original:
+                workbook_args.append("--original-xlsx")
             process = subprocess.Popen(
                 [sys.executable, "-u", str(worker), str(folder / "source.docx"), str(offers),
                  "-o", str(result), "--yes", *workbook_args],
@@ -136,7 +138,13 @@ def create_kac_app():
                     line = line.rstrip()
                     if line:
                         tail.append(line)
-                    if re.match(r"^Раздел\s+\d+\s+—", line):
+                    if line in {"KAC:preflight", "KAC:spreadsheet", "KAC:rendering"}:
+                        with lock:
+                            jobs[key].update(stage=line.split(":")[1])
+                    elif line.startswith("KAC:notice "):
+                        with lock:
+                            jobs[key]["warnings"] = [line.removeprefix("KAC:notice ")]
+                    elif re.match(r"^Раздел\s+\d+\s+—", line):
                         with lock:
                             job = jobs[key]
                             done = job.get("sections_done", 0) + 1
@@ -163,16 +171,18 @@ def create_kac_app():
                 prepared.replace(folder / "prepared.xlsx")
             with (result / "Страницы КП.csv").open(encoding="utf-8-sig", newline="") as stream:
                 rows = list(csv.reader(stream, delimiter=";"))[1:]
-            status = {"status": "done", "stage": "done", "progress": 1.0,
+            notices = result / "warnings.json"
+            status = {"warnings": json.loads(notices.read_text(encoding="utf-8")) if notices.exists() else [],
+                      "status": "done", "stage": "done", "progress": 1.0,
                       "pages": len(rows), "sections": len(sections),
                       "has_xlsx": (folder / "prepared.xlsx").is_file()}
         except ValueError as error:
             status = {"status": "error", "error": str(error)}
         except subprocess.TimeoutExpired:
-            status = {"status": "error", "error": "Сборка не завершилась за 15 минут."}
+            status = {"status": "error", "error": "За 15 минут не удалось собрать комплект. Проверьте размер PDF и область печати Excel. Для замены нескольких листов выберите «Изменить существующий КАЦ»."}
         except Exception:
             app.logger.exception("Failed to assemble KAC job %s", key)
-            status = {"status": "error", "error": "Не удалось собрать документ. Проверьте шаблон и журнал сервиса КАЦ."}
+            status = {"status": "error", "error": f"Не удалось собрать документ. Проверьте, открываются ли исходные файлы. Если ошибка повторится, сообщите администратору номер задания {key}."}
         finally:
             try:
                 (folder / "source.docx").unlink(missing_ok=True)
@@ -190,6 +200,35 @@ def create_kac_app():
                         duration_ms=int((time.time() - info.get("started", time.time())) * 1000),
                         error=status.get("error"),
                         details={"sections": status.get("sections")} if status.get("sections") else None)
+
+    def edit_job(key, action, pages, label):
+        folder = root / key
+        with lock:
+            jobs[key].update(status="processing", stage="editing", progress=0.5)
+        try:
+            if action == "inspect":
+                from revision import inspect_book
+                status = dict(status="done", stage="done", progress=1, inspected=True, **inspect_book(folder))
+                (folder / "book.pdf").replace(folder / "result.pdf")
+            else:
+                from assemble import edit_pdf
+                warnings = []
+                count, removed, added = edit_pdf(folder, action, pages, label=label, notices=warnings)
+                status = dict(status="done", stage="done", progress=1, pages=count,
+                              warnings=warnings, removed=removed, added=added, has_xlsx=False)
+        except ValueError as error:
+            status = dict(status="error", error=str(error))
+        except Exception:
+            app.logger.exception("Failed to edit KAC PDF %s", key)
+            status = dict(status="error", error="Не удалось сохранить PDF. Проверьте, что файлы открываются и доступны для изменения.")
+        finally:
+            with lock:
+                jobs[key].update(status, finished=time.time())
+                info = dict(jobs[key])
+            audit_event("build", info.get("audit_user"), app.logger, user_name=info.get("audit_name"),
+                        status=status["status"], pages=status.get("pages"), details={"action": action})
+            for name in ("book.docx", "book.pdf", "replacement.pdf"):
+                (folder / name).unlink(missing_ok=True)
 
     @app.after_request
     def headers(response):
@@ -263,17 +302,48 @@ def create_kac_app():
     def begin_upload():
         if not available:
             return jsonify(error="Обработчик КАЦ недоступен."), 503
-        request.max_content_length = 1024
+        request.max_content_length = 65536
         data = request.get_json(silent=True)
         count = data.get("files") if isinstance(data, dict) else None
-        if type(count) is not int or count < 1:
+        if type(count) is not int or count < 0:
             return jsonify(error="Выберите файлы для загрузки."), 400
+        section_numbers = data.get("sections", [])
+        if (not isinstance(section_numbers, list) or len(section_numbers) > 5000 or
+                any(type(n) is not int or n < 0 for n in section_numbers)):
+            return jsonify(error="Проверьте номера папок разделов."), 400
+        action = data.get("action", "assemble")
+        pages = data.get("pages", "")
+        revision = data.get("revision")
         owner = session.setdefault("owner", secrets.token_hex(16))
+        if action not in ("assemble", "replace", "delete", "insert", "inspect"):
+            return jsonify(error="Выберите способ правки PDF."), 400
+        if revision is not None and (not isinstance(revision, str) or not re.fullmatch("[a-f0-9]{32}", revision)
+                                     or action in ("assemble", "inspect")):
+            return jsonify(error="Выберите готовый КАЦ заново."), 400
+        if action in ("assemble", "inspect"):
+            if not count or (action == "inspect" and count != 1):
+                return jsonify(error="Выберите документы КАЦ."), 400
+        else:
+            if count != int(revision is None) + int(action != "delete"):
+                return jsonify(error="Для вставки или замены выберите новый PDF. Для удаления достаточно КАЦ."), 400
+            if not isinstance(pages, str) or not re.fullmatch(r"[1-9][0-9]{0,5}(?:-[1-9][0-9]{0,5})?", pages):
+                return jsonify(error="Укажите номер страницы или диапазон, например 41 или 41-43."), 400
         key = secrets.token_hex(16)
         with lock:
+            if revision:
+                source_job = jobs.get(revision)
+                if (not source_job or not source_job.get("inspected") or source_job["owner"] != owner
+                        or not (root / revision / "result.pdf").is_file()):
+                    return jsonify(error="Срок хранения истёк. Загрузите КАЦ ещё раз."), 404
             folder = root / key
             folder.mkdir()
-            uploads[key] = Upload(folder, owner, count)
+            uploads[key] = Upload(folder, owner, count, action=action, pages=pages,
+                                  original=data.get("original") is True)
+            uploads[key].check_sections = section_numbers
+            uploads[key].includes_excel = data.get("workbook") is True
+            if revision:
+                os.link(root / revision / "result.pdf", folder / "book.pdf")
+                uploads[key].revision = revision
         return jsonify(id=key), 201
 
     @app.post("/api/uploads/<key>/chunk")
@@ -294,7 +364,25 @@ def create_kac_app():
             except (KeyError, ValueError) as error:
                 return jsonify(error=str(error)), 400
             transfer.touched = time.time()
-            return jsonify(index=transfer.next_file, offset=transfer.offset)
+            finished = transfer.next_file > int(request.form["index"])
+            kind = request.form["kind"]
+            index, offset = transfer.next_file, transfer.offset
+        # The client waits for this acknowledgement before sending the next file.
+        # Do not hold the global job lock while parsing a document.
+        if (finished and transfer.action == "assemble" and transfer.check_sections
+                and kind in ("docx", "xlsx")):
+            from assemble import check_office
+            titles = {n: str(n) for n in transfer.check_sections}
+            try:
+                if kind == "docx":
+                    notices = check_office(transfer.folder / "source.docx", titles, len(titles) == 1,
+                                           summary=transfer.includes_excel)
+                else:
+                    notices = check_office(transfer.folder / "summary.xlsx")
+            except ValueError as error:
+                return jsonify(error=f"«{chunk.filename}». {error} Передача остальных файлов остановлена."), 400
+            return jsonify(index=index, offset=offset, warnings=notices)
+        return jsonify(index=index, offset=offset)
 
     @app.post("/api/uploads/<key>/finish")
     def finish_upload(key):
@@ -305,18 +393,21 @@ def create_kac_app():
             transfer = uploads.get(key)
             if not transfer or transfer.owner != owner:
                 return jsonify(error="Загрузка недоступна. Выберите папку заново."), 404
-            if transfer.next_file != transfer.count or not transfer.sections:
+            if transfer.next_file != transfer.count or (transfer.action == "assemble" and not transfer.sections):
                 return jsonify(error="Комплект ещё не загружен полностью."), 400
             if sum("finished" not in job for job in jobs.values()) >= 4:
                 return jsonify(error="Очередь заполнена. Повторите после завершения сборки."), 429
             source = transfer.folder / "source.docx"
-            if not source.is_file():
+            if transfer.action == "assemble" and not source.is_file():
                 if not template or not template.is_file():
                     return jsonify(error="Выберите основной DOCX."), 400
                 shutil.copyfile(template, source)
             register_job(key, owner)
             try:
-                pool.submit(run_job, key, transfer.sections)
+                if transfer.action == "assemble":
+                    pool.submit(run_job, key, transfer.sections, transfer.original)
+                else:
+                    pool.submit(edit_job, key, transfer.action, transfer.pages, transfer.label)
             except RuntimeError:
                 jobs.pop(key)
                 raise
@@ -371,7 +462,7 @@ def create_kac_app():
                 directory = folder / "offers" / sections[section]
                 directory.mkdir(parents=True, exist_ok=True)
                 offer.save(directory / name)
-            pool.submit(run_job, key, sections)
+            pool.submit(run_job, key, sections, request.form.get("original") == "true")
         except Exception:
             with lock:
                 jobs.pop(key, None)

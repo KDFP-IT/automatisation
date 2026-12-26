@@ -27,7 +27,12 @@ def upload_path(name):
 
 
 class Upload:
-    def __init__(self, folder: Path, owner, count):
+    def __init__(self, folder: Path, owner, count, *, action="assemble", pages="", original=False):
+        self.revision = None
+        self.label = ""
+        self.action = action
+        self.pages = pages
+        self.original = original
         self.folder = folder
         self.owner = owner
         self.count = count
@@ -53,7 +58,15 @@ class Upload:
             return  # Only acknowledged, sequential chunks are retried by the client.
         if offset != self.offset:
             raise ValueError("Пропущена часть файла.")
-        if kind == "docx" and index == 0 and name.lower().endswith(".docx"):
+        if self.action != "assemble":
+            expected = "book" if index == 0 and not self.revision else "replacement"
+            word = self.action == "inspect" and name.lower().endswith(".docx")
+            if kind != expected or not (word or name.lower().endswith(".pdf")) or not total:
+                raise ValueError("Для правки страниц выберите непустые PDF в указанном порядке.")
+            target = self.folder / (expected + (".docx" if word else ".pdf"))
+            if expected == "replacement":
+                self.label = Path(name.replace(chr(92), "/")).name[:200]
+        elif kind == "docx" and index == 0 and name.lower().endswith(".docx"):
             target = self.folder / "source.docx"
         elif kind == "xlsx" and name.lower().endswith(".xlsx"):
             target = self.folder / "summary.xlsx"
