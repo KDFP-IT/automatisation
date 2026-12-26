@@ -5,12 +5,15 @@ const config = ref(null)
 const files = ref([]), status = ref(null), jobId = ref(''), busy = ref(false), error = ref(''), message = ref(''), elapsed = ref(0)
 const selectedDocument = ref(null)
 const operation = ref(''), pendingMessage = ref(''), dragActive = ref(false), chatError = ref('')
+const restoring = ref(true), stopping = ref(false)
 let timer, poller, disposed = false
 const columns = ['Наименование', 'Единица измерения', 'Стоимость материала', 'НДС', 'ИНН поставщика', 'КПП поставщика', 'Дата выставления КП', 'Примечание']
-const ready = computed(() => config.value?.configured)
+const ready = computed(() => config.value?.configured && !restoring.value)
 const totalSize = computed(() => files.value.reduce((sum, f) => sum + f.size, 0))
 const timeLabel = computed(() => `${Math.floor(elapsed.value / 60)} мин ${elapsed.value % 60} с`)
 const documents = computed(() => status.value?.documents || [])
+const runningDocuments = computed(() => documents.value.filter(doc => doc.state === 'processing').length)
+const waitingDocuments = computed(() => documents.value.filter(doc => doc.state === 'pending').length)
 const readyDocuments = computed(() => documents.value.filter(doc => doc.rows.length).length)
 const routes = computed(() => documents.value.flatMap(doc => doc.routes || []))
 const previewRows = computed(() => selectedDocument.value === null ? status.value?.rows || [] : documents.value[selectedDocument.value]?.rows || [])
@@ -18,13 +21,20 @@ const previewRows = computed(() => selectedDocument.value === null ? status.valu
 async function request(path, data) {
   const response = await fetch('/kp/api/' + path, data === undefined ? { cache: 'no-store' } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), cache: 'no-store' })
   const result = await response.json().catch(() => null)
-  if (!response.ok || !result) throw new Error(result?.error || 'Сервис обработки КП недоступен. Повторите попытку.')
+  if (!response.ok || !result) {
+    const problem = new Error(result?.error || 'Сервис обработки КП недоступен. Повторите попытку.')
+    problem.status = response.status
+    throw problem
+  }
   return result
 }
 
 onMounted(async () => {
-  try { config.value = await request('config') }
-  catch (problem) { error.value = problem.message }
+  try {
+    config.value = await request('config')
+    await restore()
+  } catch (problem) { error.value = problem.message }
+  finally { restoring.value = false }
 })
 onUnmounted(() => { disposed = true; clearInterval(timer); clearTimeout(poller) })
 
@@ -37,7 +47,7 @@ function addFiles(selected) {
     if (file.size > 15 * 1024 * 1024) { error.value = `${file.name}: размер превышает 15 МБ.`; continue }
     if (!next.some(f => fileName(f) === fileName(file) && f.size === file.size && f.lastModified === file.lastModified)) next.push(file)
   }
-  if (next.length > 50 || next.reduce((sum, f) => sum + f.size, 0) > 100 * 1024 * 1024) { error.value = 'До 50 PDF, суммарно до 100 МБ.'; return }
+  if (next.length > 100 || next.reduce((sum, f) => sum + f.size, 0) > 100 * 1024 * 1024) { error.value = 'До 100 PDF, суммарно до 100 МБ.'; return }
   if (!next.length && selected?.length) error.value = 'В выбранных файлах или папке не найдено PDF.'
   files.value = next
 }
@@ -51,15 +61,52 @@ async function encode(file) {
   for (let i=0; i<bytes.length; i+=32768) binary += String.fromCharCode(...bytes.subarray(i,i+32768))
   return { name: fileName(file), pdf: btoa(binary) }
 }
-function startTimer(kind) { operation.value = kind; busy.value = true; elapsed.value = 0; const start = Date.now(); clearInterval(timer); timer = setInterval(() => { elapsed.value = Math.floor((Date.now()-start)/1000) },1000) }
+function startTimer(kind, start = Date.now()) {
+  if (disposed) return
+  operation.value = kind; busy.value = true
+  const update = () => { elapsed.value = Math.max(0, Math.floor((Date.now()-start)/1000)) }
+  update(); clearInterval(timer); timer = setInterval(update, 1000)
+}
 function finish() { busy.value = false; operation.value = ''; pendingMessage.value = ''; clearInterval(timer); clearTimeout(poller) }
+async function restore() {
+  const { job } = await request('jobs/current')
+  if (!job || disposed) return false
+  jobId.value = job.id; status.value = job; selectedDocument.value = null
+  if (job.busy) {
+    files.value = []
+    pendingMessage.value = job.pending_message || ''
+    startTimer(job.operation, job.started_at * 1000)
+    clearTimeout(poller); poller = setTimeout(poll, 1500)
+  } else {
+    finish()
+  }
+  return true
+}
+async function stop() {
+  if (!jobId.value || stopping.value || status.value?.stop_requested) return
+  stopping.value = true
+  try {
+    status.value = await request(`jobs/${jobId.value}/stop`, {})
+  } catch (problem) { error.value = problem.message }
+  finally { stopping.value = false }
+}
 async function poll() {
   if (disposed) return
   try {
-    status.value = await request('jobs/' + jobId.value)
-    if (!status.value.busy) { if (operation.value === 'chat' && status.value.error) chatError.value = status.value.error; finish(); return }
+    const result = await request('jobs/' + jobId.value)
+    if (disposed) return
+    status.value = result
+    if (!result.busy) {
+      if (operation.value === 'chat' && result.error) chatError.value = result.error
+      if (operation.value === 'files') files.value = []
+      finish(); return
+    }
     error.value = ''
-  } catch (problem) { if (operation.value === 'chat') chatError.value = problem.message; else error.value = problem.message; finish(); return }
+  } catch (problem) {
+    if (disposed) return
+    if (operation.value === 'chat') chatError.value = problem.message; else error.value = problem.message
+    if (problem.status === 404) { finish(); return }
+  }
   if (!disposed) poller = setTimeout(poll, 1500)
 }
 async function start() {
@@ -69,8 +116,11 @@ async function start() {
     const payload = []
     for (const file of files.value) payload.push(await encode(file))
     const response = await request('jobs', { files:payload })
-    jobId.value = response.id; await poll()
-  } catch (problem) { error.value = problem.message; finish() }
+    jobId.value = response.id; files.value = []; await poll()
+  } catch (problem) {
+    error.value = problem.message; finish()
+    try { await restore() } catch { /* The original error remains visible. */ }
+  }
 }
 async function refine() {
   if (!message.value.trim() || !status.value?.rows.length || busy.value || !ready.value) return
@@ -89,7 +139,7 @@ async function refine() {
       <UCard>
         <template #header><h2 class="text-xl font-semibold text-highlighted">Коммерческие предложения</h2></template>
         <div class="rounded-lg border border-dashed p-5 text-center transition-colors" :class="dragActive ? 'border-primary bg-primary/10' : 'border-accented hover:border-primary/60'" @dragenter.prevent="dragActive = !busy" @dragover.prevent="dragActive = !busy" @dragleave.prevent="dragActive = false" @drop.prevent="dragActive=false; addFiles($event.dataTransfer.files)">
-          <div class="flex justify-center"><UIcon name="i-lucide-upload" class="size-7 text-primary transition-transform" :class="dragActive ? '-translate-y-1 scale-110' : ''"/></div><p class="mt-2 font-semibold">{{ dragActive ? 'Отпустите файлы здесь' : 'Перетащите PDF сюда' }}</p><p class="mt-1 text-sm text-muted">До 50 файлов · 15 МБ на файл · 100 МБ суммарно</p>
+          <div class="flex justify-center"><UIcon name="i-lucide-upload" class="size-7 text-primary transition-transform" :class="dragActive ? '-translate-y-1 scale-110' : ''"/></div><p class="mt-2 font-semibold">{{ dragActive ? 'Отпустите файлы здесь' : 'Перетащите PDF сюда' }}</p><p class="mt-1 text-sm text-muted">До 100 файлов · 15 МБ на файл · 100 МБ суммарно</p>
           <div class="mt-4 flex flex-wrap justify-center gap-2">
             <UButton as="label" color="neutral" variant="outline" icon="i-lucide-file-text" :disabled="busy" class="cursor-pointer">Выбрать PDF<input type="file" accept=".pdf,application/pdf" multiple class="sr-only" :disabled="busy" @change="addFiles($event.target.files); $event.target.value=''" /></UButton>
             <UButton as="label" color="neutral" variant="outline" icon="i-lucide-folder-open" :disabled="busy" class="cursor-pointer">Выбрать папку<input type="file" webkitdirectory multiple class="sr-only" :disabled="busy" @change="addFiles($event.target.files); $event.target.value=''" /></UButton>
@@ -100,7 +150,7 @@ async function refine() {
           <div class="flex items-center justify-between gap-2 border-b border-default p-3 text-sm"><span class="font-semibold">{{ files.length }} PDF · {{ (totalSize / 1024 / 1024).toFixed(2) }} МБ</span><UButton size="xs" color="neutral" variant="ghost" :disabled="busy" @click="files=[]">Очистить</UButton></div>
           <ul class="max-h-60 divide-y divide-default overflow-auto"><li v-for="(file,i) in files" :key="i" class="flex items-center gap-3 p-3 text-sm"><UIcon name="i-lucide-file-text" class="size-5 shrink-0 text-muted"/><span class="min-w-0 flex-1 break-all">{{ fileName(file) }}</span><UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" :disabled="busy" aria-label="Удалить файл" @click="files.splice(i,1)"/></li></ul>
         </div>
-        <template #footer><div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><div class="min-w-0 flex-1" role="status"><div v-if="operation === 'files'" class="flex items-center gap-3 rounded-lg border border-default bg-muted p-3"><div class="relative grid size-11 shrink-0 place-items-center rounded-full border-2 border-primary/20"><UIcon name="i-lucide-file-text" class="size-5 text-primary"/><span class="absolute inset-[-2px] rounded-full border-2 border-transparent border-t-primary motion-safe:animate-spin"/></div><div class="min-w-0 flex-1"><div class="flex items-center justify-between gap-2 text-sm"><span class="font-semibold">{{ status ? `${status.done} из ${status.total} обработано` : 'Подготовка PDF' }}</span><span class="shrink-0 text-xs tabular-nums text-muted">{{ timeLabel }}</span></div><div class="mt-2 flex flex-wrap gap-1" aria-hidden="true"><span v-for="(file,i) in files" :key="i" class="h-1.5 min-w-2 flex-1 rounded-full" :class="documents[i]?.state === 'complete' ? 'bg-success' : documents[i]?.state === 'failed' ? 'bg-error' : documents[i]?.state === 'processing' ? 'bg-primary motion-safe:animate-pulse' : 'bg-accented'"/></div></div></div></div><UButton size="lg" :disabled="!ready || !files.length || busy" @click="start">Считать КП</UButton></div></template>
+        <template #footer><div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><div class="min-w-0 flex-1" role="status"><div v-if="operation === 'files'" class="flex items-center gap-3 rounded-lg border border-default bg-muted p-3"><div class="relative grid size-11 shrink-0 place-items-center rounded-full border-2 border-primary/20"><UIcon name="i-lucide-file-text" class="size-5 text-primary"/><span class="absolute inset-[-2px] rounded-full border-2 border-transparent border-t-primary motion-safe:animate-spin"/></div><div class="min-w-0 flex-1"><div class="flex items-center justify-between gap-2 text-sm"><span class="font-semibold">{{ status?.stop_requested ? 'Остановка: завершение текущих операций' : status ? `${status.done} из ${status.total} обработано` : 'Подготовка PDF' }}</span><span class="shrink-0 text-xs tabular-nums text-muted">{{ timeLabel }}</span></div><p v-if="status && !status.stop_requested" class="mt-1 text-xs text-muted">{{ runningDocuments }} в обработке · {{ waitingDocuments }} в очереди</p><div class="mt-2 flex flex-wrap gap-1" aria-hidden="true"><span v-for="i in (status?.total || files.length)" :key="i" class="h-1.5 min-w-2 flex-1 rounded-full" :class="documents[i-1]?.state === 'complete' ? 'bg-success' : documents[i-1]?.state === 'failed' ? 'bg-error' : documents[i-1]?.state === 'processing' ? 'bg-primary motion-safe:animate-pulse' : 'bg-accented'"/></div></div></div></div><UButton v-if="operation === 'files' && status?.busy" size="lg" color="neutral" variant="outline" icon="i-lucide-square" :disabled="stopping || status.stop_requested" @click="stop">{{ status.stop_requested ? 'Останавливается' : 'Остановить' }}</UButton><UButton size="lg" :disabled="!ready || !files.length || busy" @click="start">Считать КП</UButton></div></template>
       </UCard>
       <UCard>
         <template #header><h2 class="text-xl font-semibold text-highlighted">Что формируется</h2></template>
@@ -108,11 +158,22 @@ async function refine() {
         <div class="flex items-center gap-2"><UIcon name="i-lucide-file-spreadsheet" class="size-5 text-primary"/><h3 class="font-semibold">Материалы для КАЦ</h3></div>
         <ul class="mt-2 divide-y divide-default text-sm text-muted"><li v-for="column in columns" :key="column" class="py-2">{{ column }}</li></ul>
         <div class="mt-5 border-t border-default pt-4"><div class="flex items-center gap-2"><UIcon name="i-lucide-file-spreadsheet" class="size-5 text-primary"/><h3 class="font-semibold">Адреса для транспортных схем</h3></div><ul class="mt-2 divide-y divide-default text-sm text-muted"><li v-for="column in ['Адрес отправления', 'Адрес объекта', 'Примечание']" :key="column" class="py-2">{{ column }}</li></ul></div>
+        <details class="mt-5 border-t border-default pt-4 text-sm">
+          <summary class="flex cursor-pointer items-center gap-2 font-semibold"><UIcon name="i-lucide-info" class="size-5 text-primary"/>Как работает обработка</summary>
+          <ul class="mt-3 list-disc space-y-2 pl-5 text-muted">
+            <li>До {{ config?.file_workers || 4 }} КП одновременно на всех пользователей. Свободные места распределяются равномерно, по мере завершения файлов.</li>
+            <li>Можно закрыть или обновить страницу. При возвращении активная сессия восстановится.</li>
+            <li>При остановке текущие операции завершаются, готовые результаты доступны для скачивания.</li>
+            <li>Читаемые PDF сначала обрабатывает модель. Для сканов и сомнительных результатов применяется OCR.</li>
+            <li>После завершения список загрузки очищается. Последний результат доступен в течение часа.</li>
+          </ul>
+        </details>
       </UCard>
     </div>
     <UAlert v-if="error" class="mt-6" color="error" :description="error"/>
     <UCard v-if="status" class="mt-6">
       <template #header><div class="flex flex-wrap items-center justify-between gap-3"><div><h2 class="text-xl font-semibold">Результат обработки</h2><p class="mt-1 text-sm text-muted">{{ status.rows.length }} позиций · {{ status.done }} из {{ status.total }} PDF<span v-if="status.revision > 1"> · Версия {{ status.revision }}</span></p></div><div class="flex flex-wrap gap-2"><UButton v-if="status.total > 1 && readyDocuments" :to="`/kp/api/jobs/${jobId}/archive`" external download color="neutral" variant="outline" size="lg"><UIcon name="i-lucide-file-archive" class="size-5"/>Скачать отдельные (ZIP)</UButton><UButton v-if="status.rows.length && status.revision && !status.busy" :to="`/kp/api/jobs/${jobId}/xlsx`" external download icon="i-lucide-download" size="lg">{{ status.total > 1 ? 'Скачать сводный Excel' : 'Скачать Excel' }}</UButton></div></div></template>
+      <UAlert v-if="status.stop_requested && status.operation === 'files'" class="mb-4" color="warning" :description="status.busy ? 'Остановка запрошена. Текущие операции завершаются, новые КП не запускаются.' : 'Обработка остановлена. Готовые результаты можно скачать.'"/>
       <UAlert v-if="status.error && !chatError" color="warning" :description="status.error"/>
       <div v-if="status.warnings.length" class="mb-4 rounded-lg border border-warning/30 bg-warning/5 p-3 text-sm"><h3 class="font-semibold">Замечания</h3><ul class="mt-2 list-disc space-y-1 pl-5"><li v-for="warning in status.warnings" :key="warning">{{ warning }}</li></ul></div>
       <div v-if="!status.busy && status.documents?.some(d=>d.sha256)" class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-default p-3"><div><h3 class="font-semibold">Данные для согласования поставщиков</h3><p class="text-sm text-muted">Реквизиты, адрес склада и привязка к исходному PDF.</p></div><UButton :to="{path:'/supplier-approval',query:{package:jobId}}" icon="i-lucide-arrow-right" color="neutral" variant="outline">Перейти к согласованию</UButton></div>
