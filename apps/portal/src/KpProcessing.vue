@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 const config = ref(null)
+const routeDestination = ref('')
 const files = ref([]), status = ref(null), jobId = ref(''), busy = ref(false), error = ref(''), message = ref(''), elapsed = ref(0)
 const selectedDocument = ref(null)
 const operation = ref(''), pendingMessage = ref(''), dragActive = ref(false), chatError = ref('')
@@ -16,6 +17,8 @@ const runningDocuments = computed(() => documents.value.filter(doc => doc.state 
 const waitingDocuments = computed(() => documents.value.filter(doc => doc.state === 'pending').length)
 const readyDocuments = computed(() => documents.value.filter(doc => doc.rows.length).length)
 const routes = computed(() => documents.value.flatMap(doc => doc.routes || []))
+const routeHeaders = computed(() => ['Адрес отправления', 'Адрес объекта', 'Примечание',
+  ...(routes.value.some(r => r.length > 3) ? ['ИНН', 'КПП'] : [])])
 const previewRows = computed(() => selectedDocument.value === null ? status.value?.rows || [] : documents.value[selectedDocument.value]?.rows || [])
 
 async function request(path, data) {
@@ -115,8 +118,8 @@ async function start() {
   try {
     const payload = []
     for (const file of files.value) payload.push(await encode(file))
-    const response = await request('jobs', { files:payload })
-    jobId.value = response.id; files.value = []; await poll()
+    const response = await request('jobs', { files:payload, route_destination:routeDestination.value.trim() })
+    routeDestination.value = ''; jobId.value = response.id; files.value = []; await poll()
   } catch (problem) {
     error.value = problem.message; finish()
     try { await restore() } catch { /* The original error remains visible. */ }
@@ -150,6 +153,9 @@ async function refine() {
           <div class="flex items-center justify-between gap-2 border-b border-default p-3 text-sm"><span class="font-semibold">{{ files.length }} PDF · {{ (totalSize / 1024 / 1024).toFixed(2) }} МБ</span><UButton size="xs" color="neutral" variant="ghost" :disabled="busy" @click="files=[]">Очистить</UButton></div>
           <ul class="max-h-60 divide-y divide-default overflow-auto"><li v-for="(file,i) in files" :key="i" class="flex items-center gap-3 p-3 text-sm"><UIcon name="i-lucide-file-text" class="size-5 shrink-0 text-muted"/><span class="min-w-0 flex-1 break-all">{{ fileName(file) }}</span><UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" :disabled="busy" aria-label="Удалить файл" @click="files.splice(i,1)"/></li></ul>
         </div>
+        <UFormField class="mt-4" label="Общий адрес объекта для транспортных схем" description="Необязательно. Заполните, только если все поставки идут в одну точку. Этот адрес заменит адреса доставки в Excel для маршрутов. Исходные данные останутся в примечаниях.">
+          <UInput v-model="routeDestination" class="w-full" maxlength="400" :disabled="busy" placeholder="Кемеровская область, г. Кемерово, ул. Автозаводская, 6" />
+        </UFormField>
         <template #footer><div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><div class="min-w-0 flex-1" role="status"><div v-if="operation === 'files'" class="flex items-center gap-3 rounded-lg border border-default bg-muted p-3"><div class="relative grid size-11 shrink-0 place-items-center rounded-full border-2 border-primary/20"><UIcon name="i-lucide-file-text" class="size-5 text-primary"/><span class="absolute inset-[-2px] rounded-full border-2 border-transparent border-t-primary motion-safe:animate-spin"/></div><div class="min-w-0 flex-1"><div class="flex items-center justify-between gap-2 text-sm"><span class="font-semibold">{{ status?.stop_requested ? 'Остановка: завершение текущих операций' : status ? `${status.done} из ${status.total} обработано` : 'Подготовка PDF' }}</span><span class="shrink-0 text-xs tabular-nums text-muted">{{ timeLabel }}</span></div><p v-if="status && !status.stop_requested" class="mt-1 text-xs text-muted">{{ runningDocuments }} в обработке · {{ waitingDocuments }} в очереди</p><div class="mt-2 flex flex-wrap gap-1" aria-hidden="true"><span v-for="i in (status?.total || files.length)" :key="i" class="h-1.5 min-w-2 flex-1 rounded-full" :class="documents[i-1]?.state === 'complete' ? 'bg-success' : documents[i-1]?.state === 'failed' ? 'bg-error' : documents[i-1]?.state === 'processing' ? 'bg-primary motion-safe:animate-pulse' : 'bg-accented'"/></div></div></div></div><UButton v-if="operation === 'files' && status?.busy" size="lg" color="neutral" variant="outline" icon="i-lucide-square" :disabled="stopping || status.stop_requested" @click="stop">{{ status.stop_requested ? 'Останавливается' : 'Остановить' }}</UButton><UButton size="lg" :disabled="!ready || !files.length || busy" @click="start">Считать КП</UButton></div></template>
       </UCard>
       <UCard>
@@ -179,8 +185,8 @@ async function refine() {
       <div v-if="!status.busy && status.documents?.some(d=>d.sha256)" class="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-default p-3"><div><h3 class="font-semibold">Данные для согласования поставщиков</h3><p class="text-sm text-muted">Реквизиты, адрес склада и привязка к исходному PDF.</p></div><UButton :to="{path:'/supplier-approval',query:{package:jobId}}" icon="i-lucide-arrow-right" color="neutral" variant="outline">Перейти к согласованию</UButton></div>
       <div v-if="routes.length && !status.busy" class="mb-5 overflow-hidden rounded-lg border border-default">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-default p-3"><div><h3 class="font-semibold">Адреса для транспортных схем</h3><p class="mt-1 text-xs text-muted">{{ routes.length }} строк · {{ routes.filter(r => !r[0] || !r[1]).length }} с неполным адресом</p></div><UButton :to="`/kp/api/jobs/${jobId}/routes`" external download icon="i-lucide-download" color="neutral" variant="outline">Скачать адреса Excel</UButton></div>
-        <div class="overflow-auto"><table class="w-full min-w-[560px] text-left text-sm"><thead class="bg-muted"><tr><th v-for="column in ['Адрес отправления','Адрес объекта','Примечание']" :key="column" class="p-3">{{ column }}</th></tr></thead><tbody class="divide-y divide-default"><tr v-for="(row,i) in routes" :key="i"><td v-for="(cell,j) in row" :key="j" class="p-3 align-top" :class="!cell && j<2 ? 'text-warning' : ''">{{ cell || (j<2 ? 'Не указан' : '') }}</td></tr></tbody></table></div>
-        <p v-if="routes.some(r => !r[0] || !r[1])" class="border-t border-default p-3 text-xs text-warning">Заполните отсутствующие адреса в Excel перед загрузкой в транспортные схемы.</p>
+        <div class="overflow-auto"><table class="w-full min-w-[560px] text-left text-sm"><thead class="bg-muted"><tr><th v-for="column in routeHeaders" :key="column" class="p-3">{{ column }}</th></tr></thead><tbody class="divide-y divide-default"><tr v-for="(row,i) in routes" :key="i"><td v-for="(column,j) in routeHeaders" :key="column" class="p-3 align-top" :class="!row[j] && j<2 ? 'text-warning' : ''">{{ row[j] || (j<2 ? 'Не указан' : '') }}</td></tr></tbody></table></div>
+        <p v-if="routes.some(r => !r[0] || !r[1])" class="border-t border-default p-3 text-xs text-warning">Дополните адреса в Excel или при загрузке в «Транспортные схемы».</p>
       </div>
       <div v-if="status.total > 1 || operation === 'files'" class="mb-5 overflow-hidden rounded-lg border border-default">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-default p-3"><h3 class="font-semibold">Коммерческие предложения</h3><UButton :color="selectedDocument === null ? 'primary' : 'neutral'" :variant="selectedDocument === null ? 'solid' : 'outline'" size="sm" @click="selectedDocument=null"><UIcon name="i-lucide-file-spreadsheet" class="size-4"/>Все позиции</UButton></div>

@@ -109,20 +109,68 @@ def extract_routes(response):
     return []
 
 
+def map_routes(rows, shared_address=""):
+    """Prepare the transport export only. Keep the source details in its note."""
+    result = []
+    for origin, destination, note in rows:
+        details = []
+        def clean(value):
+            if not value:
+                return None
+            value = " ".join(value.split())
+            original = value
+            value = re.sub(r"^(?:адрес (?:доставки|объекта|склада|отгрузки)|склад|место отгрузки)\s*:\s*", "", value, flags=re.I)
+            value = re.sub(r"^(?:Россия,\s*)?\d{6},\s*", "", value)
+            value = re.sub(r",\s*(?:офис|оф\.|комн?\.|помещение|пом\.|этаж|\d+(?:-й)?\s+этаж)(?=\s|№|\d|,|$)[^,]*", "", value, flags=re.I)
+            if value != original:
+                details.append("В КП — " + original)
+            return value or None
+        origin = clean(origin)
+        if shared_address:
+            if destination and destination != shared_address:
+                details.append("Пункт из КП — " + destination)
+            destination = shared_address
+            details.append("Адрес объекта задан пользователем")
+            if note:
+                note = note.replace("На проверке: адрес отправления, адрес объекта.", "На проверке: адрес отправления.").replace("На проверке: адрес объекта.", "")
+        else:
+            destination = clean(destination)
+        if note:
+            details.append(note.strip())
+        result.append([origin, destination, ". ".join(filter(None, details)) or None])
+    return result
+
+
+def export_routes(document):
+    rows = document.get("routes", [])
+    suppliers = document.get("approval", [])
+    records = []
+    for origin, destination, note in rows:
+        matched = [s for s in suppliers if origin and s.get("warehouse_address") and
+                   map_routes([[s["warehouse_address"], None, None]])[0][0] == origin]
+        choices = matched or suppliers
+        supplier = choices[0] if len(choices) == 1 else {}
+        if not matched and not re.search(r"(?:склад|отгрузк)[^.;]{0,55}не (?:подтверж|указан)|юридическ", note or "", re.I):
+            note = " ".join(filter(None, (note, "Склад не подтверждён. Уточните место отгрузки.")))
+        records.append([origin, destination, note, supplier.get("inn", ""), supplier.get("kpp", "")])
+    return records if any(any(r[3:]) for r in records) else [r[:3] for r in records]
+
+
 def routes_excel(rows):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
     book = Workbook()
     sheet = book.active
     sheet.title = 'Маршруты'
-    sheet.append(['Адрес отправления', 'Адрес объекта', 'Примечание'])
+    with_ids = any(any(r[3:]) for r in rows)
+    sheet.append(['Адрес отправления', 'Адрес объекта', 'Примечание'] + (['ИНН', 'КПП'] if with_ids else []))
     for row in rows:
-        sheet.append(row)
+        sheet.append(row if with_ids else row[:3])
         for cell in sheet[sheet.max_row]:
             if cell.data_type == 'f': cell.data_type = 's'
             cell.alignment = Alignment(wrap_text=True, vertical='top')
     for cell in sheet[1]: cell.font = Font(bold=True)
-    for col, width in zip('ABC', (55, 55, 70)): sheet.column_dimensions[col].width = width
+    for col, width in zip('ABCDE', (55, 55, 70, 18, 15)): sheet.column_dimensions[col].width = width
     sheet.freeze_panes = 'A2'
     output = BytesIO()
     book.save(output)
@@ -525,7 +573,7 @@ def run(data, progress=lambda stage: None):
         'Кроме rows верни служебный JSON price_audit: {"basis":"net или gross","total":число или null,"adjustment":число или null,"lines":[{"quantity":число или null,"amount":число или null}]}. '
         'Выбери единую базу цен для КП (net — без НДС, gross — с НДС) согласно исходнику и существующим правилам. lines строго в порядке rows. Количество, напечатанная сумма позиции и общий итог должны быть извлечены непосредственно из КП на той же базе НДС. Не подменяй напечатанные суммы вычисленными. adjustment — отдельные явно указанные скидки со знаком минус или надбавки, 0 при отсутствии. Неизвестные значения оставь null. '
         'Сверь цену × количество с суммой позиции и сумму всех позиций с общим итогом. При расхождении повторно проверь цифры по оригиналу, особенно ведущие цифры, и отметь оставшиеся сомнения в примечании. '
-        'В том же JSON верни routes — массив строк ровно из трёх значений: [адрес отправления, адрес объекта, примечание]. Одна строка на каждую явно указанную отдельную пару адресов доставки в КП, одинаковые пары внутри одного КП не повторяй. Адрес отправления — фактический склад, пункт отгрузки или адрес поставщика при отсутствии склада; укажи в примечании, если место отгрузки не подтверждено и использован адрес поставщика. Адрес объекта — явно указанный адрес доставки, не юридический адрес заказчика. Если указан только город, сохрани город и отметь отсутствие точного адреса. Если адрес не найден, оставь null и объясни в примечании, не подставляй предположения. Верни хотя бы одну строку даже при отсутствии обоих адресов. '
+        'В том же JSON верни routes — массив строк ровно из трёх значений: [адрес отправления, адрес объекта, примечание]. Одна строка на каждую явно указанную отдельную пару адресов доставки в КП, одинаковые пары внутри одного КП не повторяй. Адрес отправления — фактический склад, пункт отгрузки или адрес поставщика при отсутствии склада; укажи в примечании, если место отгрузки не подтверждено и использован адрес поставщика. Адрес объекта — явно указанный адрес доставки, не юридический адрес заказчика. Если указан только город, сохрани город и отметь отсутствие точного адреса. Если адрес не найден, оставь null и объясни в примечании, не подставляй предположения. Для карт пиши регион, населённый пункт, улицу, дом, корпус или точку въезда, только если они указаны. Название проекта, описание строительства, индекс, офис, телефон, условия доставки и название организации вынеси в примечание. Если есть только название проекта без адреса, сохрани название в примечании и оставь адрес null. При подстановке юридического адреса обязательно отметь, что склад не подтверждён. Верни хотя бы одну строку даже при отсутствии обоих адресов. '
         'Дополнительно верни approval — массив объектов по фактическим поставщикам: supplier, inn, kpp, legal_address, warehouse_address, note. Все поля строки или null. Юридический адрес и фактический склад различай; не подставляй юридический адрес вместо склада, если склад не указан. ИНН и КПП должны принадлежать поставщику. Указывай только подтвержденные оригиналом данные. Если юридический адрес указан рядом с ИНН/КПП поставщика, извлеки его полностью, включая индекс, улицу, дом, корпус и помещение, не используй адрес покупателя или банка. При отсутствии полного адреса оставь null и поясни. '
         'Не выдумывай данные. Не обещай последующую обработку и не создавай файл самостоятельно. '
         'Если данные прочитать невозможно, верни {"rows": [], "error": "конкретная причина"}.'

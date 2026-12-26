@@ -44,7 +44,8 @@ services:
     restart: unless-stopped
     init: true
     environment:
-      TRANSPORT_STATIONS_FILE: /app/stations/stations_ru.json
+      DADATA_API_KEY: ${DADATA_API_KEY:-}
+      TRANSPORT_STATIONS_FILE: /app/stations/freicon-ru-v1.json
     volumes:
       - transport-stations:/app/stations
     networks:

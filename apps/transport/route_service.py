@@ -1,4 +1,7 @@
 import asyncio
+import json
+import urllib.request
+import urllib.error
 import os
 import random
 import re
@@ -9,7 +12,7 @@ from typing import Optional
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, TimeoutError as PlaywrightTimeout, async_playwright
 
-from station_finder import StationFinder, StationLookupError, extract_coords_from_yandex_url
+from station_finder import haversine_km, StationFinder, extract_coords_from_yandex_url
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", str(BASE_DIR / "output")))
@@ -23,7 +26,114 @@ BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "").strip() or None
 # Maps display long distances with ordinary or non-breaking thousands separators.
 DISTANCE_NUMBER = r"\d+(?:[ \xa0\u202f\u2009]\d{3})*(?:[.,]\d+)?"
 AUTO_DISTANCE = re.compile(rf"\b({DISTANCE_NUMBER})\s*(км|м)\b", re.I)
-RAIL_DISTANCE = re.compile(rf"\b({DISTANCE_NUMBER})\s*км\b", re.I)
+
+
+async def open_provider(page, provider, url, timeout):
+    for attempt in range(2):
+        try:
+            response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        except PlaywrightTimeout as error:
+            raise RuntimeError(f"{provider} — превышено время ожидания страницы") from error
+        if not response or response.status < 400:
+            return
+        if attempt or response.status not in (500, 502, 503, 504):
+            raise RuntimeError(f"{provider} — HTTP {response.status} при открытии страницы")
+        await asyncio.sleep(3)
+
+
+COORDS = re.compile(r"-?\d{1,2}\.\d+\s*,\s*-?\d{1,3}\.\d+")
+SKIP = set("россия рф область обл район р н край регион республика респ г город д дом ул улица проспект просп пр т проезд шоссе ш пос поселок п пгт дер село с деревня корп корпус стр строение офис оф зд здание строение бульвар".split())
+
+
+def compact_building(text):
+    text = re.sub(r"(?<=\d),?\s+лит(?:ера)?\.?\s*([а-я])\b", r"\1", text, flags=re.I)
+    for kind, suffix in (("стр(?:оение)?", "с"), ("корп(?:ус)?", "к")):
+        text = re.sub(rf"(?<=\d),?\s+{kind}\.?\s*(?=\d)", suffix, text, flags=re.I)
+    return text
+
+
+def map_query(address):
+    query = re.sub(r"^(?:Россия,\s*)?\d{6},\s*", "", address.strip(), flags=re.I)
+    query = re.sub(r",\s*(?:офис|оф\.|комн?\.|помещение|пом\.|этаж|\d+(?:-й)?\s+этаж)(?=\s|№|\d|,|$)[^,]*", "", query, flags=re.I)
+    if COORDS.fullmatch(query):
+        lat, lon = map(float, query.split(","))
+        if abs(lat) > 90 or abs(lon) > 180:
+            raise ValueError("Проверьте координаты — сначала широта, затем долгота")
+    query = re.sub(r"^(г\.?\s*Санкт-Петербург),\s*вн\.тер\.г\.\s*муниципальный округ [^,]+,(?=\s*ул\b)", r"\1,", query, flags=re.I)
+    return compact_building(query)
+
+
+def address_tokens(text):
+    text = re.sub(r"\bб-р\b", "бульвар", text, flags=re.I)
+    text = re.split(r",\s*(?:офис|оф\.)\s*\d", text.lower().replace("ё", "е"))[0]
+    return {word for word in re.findall(r"[а-яa-z]+|\d+(?:/\d+)?[а-яa-z]?", text)
+            if word not in SKIP and not re.fullmatch(r"\d{6}", word)}
+
+
+def address_numbers(text):
+    # Preserve the order of house and building numbers, including a repeated number.
+    return re.findall(r"(?<!\d)(?!\d{6}\b)\d+(?:/\d+)?[а-яa-z]?", text.casefold())
+
+
+def matching_suggestion(address, options):
+    """Match significant words and house numbers, irrespective of display order."""
+    address = map_query(address)
+    wanted = address_tokens(address)
+    if not wanted:
+        return None
+    house = address_numbers(address)
+    # Maps often omit the region when the city is shown explicitly.
+    parts = address.split(",")
+    if len(parts) >= 3 and re.search(r"\b(?:обл|область|край|республика)\b", parts[0], re.I):
+        if re.search(r"\b(?:г|город)\b", parts[1], re.I):
+            wanted = address_tokens(",".join(parts[1:]))
+    initials = re.findall(r"\b([а-я])\.\s+([а-я]{3,})", address.casefold())
+    initials = [(a,b) for a,b in initials if a not in SKIP]
+    matches = []
+    for index, option in enumerate(options):
+        option = compact_building(option)
+        actual = address_tokens(option)
+        if initials and all(re.search(rf"\b{a}[а-яё]*\.?\s+{b}\b", option.casefold()) for a,b in initials):
+            actual.update(a for a, _ in initials)
+        if wanted <= actual and (not house or house == address_numbers(option)):
+            matches.append((len(actual - wanted), index))
+    if not matches:
+        return None
+    best = min(matches)[0]
+    choices = [i for score, i in matches if score == best]
+    if len({frozenset(address_tokens(options[i])) for i in choices}) > 1:
+        return None
+    return choices[0]
+
+
+def displayed_tariff(text):
+    # FreiCON's footer mentions 54 and 25 km even when no route exists.
+    if re.search(r"маршрут не найден|не найдено подходящего маршрута", text, re.I):
+        raise RuntimeError("FreiCON не нашёл маршрут между выбранными станциями")
+    total = re.search(
+        rf"(?im)^\s*(?:Всего|Итого|Общее\s+расстояние|Тарифное\s+расстояние)\s*[:—-]?\s*({DISTANCE_NUMBER})\s*км\b",
+        text,
+    )
+    if total:
+        return distance_number(total[1]) or None
+
+
+def tariff_preview(start, end):
+    """Use the distance displayed by FreiCON to rank pairs before rendering maps."""
+    a, b = start["code"], end["code"]
+    if not all(re.fullmatch(r"[0-9]{6}", code) for code in (a, b)):
+        raise ValueError("Неверный код станции")
+    url = ("https://online.freicon.ru/api/v1/online/reference/stations-route"
+           f"?fromCode={a}&toCode={b}&dataType=allPoints")
+    with urllib.request.urlopen(url, timeout=18) as response:
+        payload = json.load(response)
+    stations = payload.get("stations") or []
+    km = payload.get("tariffDistance")
+    if (payload.get("errorCode") != "OK" or not stations or stations[0]["code"] != a
+            or stations[-1]["code"] != b or not isinstance(km, (float, int)) or not km > 0):
+        raise ValueError("FreiCON не подтвердил тарифное расстояние для этой пары")
+    return {"rail_distance_km": km, "rail_image_file": None,
+            "rail_station_from": f"{start['name']} ({a})", "rail_station_to": f"{end['name']} ({b})"}
 
 
 def distance_number(value: str) -> float:
@@ -62,7 +172,9 @@ class YandexRouteService:
         self._last_request_ts = 0.0
         self.station_finder = StationFinder()
         self._auto_cache: dict = {}
+        self._points = {}
         self._rail_cache: dict = {}
+        self._tariffs = {}
 
     async def start(self) -> None:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -142,21 +254,34 @@ class YandexRouteService:
                 raise
             await later.click(timeout=3500)
             await locator.click(timeout=6500)
+        address = map_query(address)
         await locator.fill("")
         await locator.type(address, delay=random.randint(35, 70))
         await asyncio.sleep(1.2)
 
-        suggest = page.locator(
-            '[class*="suggest-item"]:visible, [role="option"]:visible, [class*="suggest"] li:visible'
-        ).first
-        try:
-            await suggest.wait_for(state="visible", timeout=6000)
-            await asyncio.sleep(0.3)
-            await suggest.click()
-        except Exception:
-            await locator.press("ArrowDown")
-            await asyncio.sleep(0.3)
+        if COORDS.fullmatch(address.strip()):
             await locator.press("Enter")
+            return
+        suggestions = page.locator(
+            '[role="option"]:visible, [class*="suggest-item"]:visible, [class*="suggest"] li:visible'
+        )
+        try:
+            await suggestions.first.wait_for(state="visible", timeout=6000)
+        except PlaywrightTimeout as error:
+            raise RuntimeError(f"Яндекс Карты — нет подсказок для поля «{placeholder_part}». Уточните адрес") from error
+        # The map renders nested elements for a single option. Prefer complete labels.
+        for attempt in range(3):
+            labels = await suggestions.all_inner_texts()
+            chosen = matching_suggestion(address, labels)
+            if chosen is not None:
+                item = suggestions.nth(chosen)
+                if await item.inner_text() == labels[chosen]:
+                    await item.click(timeout=5000)
+                    return
+            await asyncio.sleep(0.5)
+        first = next((" ".join(label.split())[:130] for label in labels if label.strip()), "")
+        hint = f" Первый вариант на карте — «{first}»." if first else ""
+        raise RuntimeError(f"Яндекс Карты — поле «{placeholder_part}». Нет точного совпадения с «{address}».{hint} Сверьте город, дом, строение и литеру или укажите координаты въезда.")
 
     async def _build_auto_unlocked(self, address_from: str, address_to: str) -> dict:
         await self._ensure_browser()
@@ -169,7 +294,13 @@ class YandexRouteService:
         last_exc = None
         for attempt_no in range(2):
             try:
-                result = await self._build_auto_once(address_from, address_to)
+                endpoints = (address_from, address_to)
+                queries = [self._points.get(map_query(point), point) for point in endpoints]
+                result = await self._build_auto_once(*queries)
+                result.update(address_from=address_from, address_to=address_to)
+                for address, coords in zip(endpoints, extract_coords_from_yandex_url(result["yandex_url"])):
+                    if coords and not COORDS.fullmatch(address.strip()):
+                        self._points[map_query(address)] = f"{coords[0]}, {coords[1]}"
                 self._auto_cache[cache_key] = dict(result)
                 return result
             except RuntimeError as e:
@@ -195,9 +326,12 @@ class YandexRouteService:
 
         try:
             print(f"[Авто] Строю маршрут: {address_from} -> {address_to}")
-            await page.goto(
-                "https://yandex.ru/maps/?mode=routes&rtt=auto",
-                wait_until="domcontentloaded",
+            url = "https://yandex.ru/maps/?mode=routes&rtt=auto"
+            by_coords = all(COORDS.fullmatch(q.strip()) for q in (address_from, address_to))
+            if by_coords:
+                url += "&rtext=" + "~".join(map_query(q).replace(" ", "") for q in (address_from, address_to))
+            await open_provider(page, "Яндекс Карты",
+                url,
                 timeout=30000,
             )
 
@@ -211,9 +345,10 @@ class YandexRouteService:
                 await self._dump_debug(page)
                 raise RuntimeError("Яндекс показал SmartCaptcha (см. output/debug_error.png).")
 
-            await self._fill_route_point(page, "Откуда", 0, address_from)
-            await asyncio.sleep(random.uniform(0.8, 1.3))
-            await self._fill_route_point(page, "Куда", 1, address_to)
+            if not by_coords:
+                await self._fill_route_point(page, "Откуда", 0, address_from)
+                await asyncio.sleep(random.uniform(0.8, 1.3))
+                await self._fill_route_point(page, "Куда", 1, address_to)
 
             distance = None
             duration = None
@@ -321,6 +456,11 @@ class YandexRouteService:
                 if not destination:
                     await self._fill_route_point(page, "Куда", 1, address_to)
 
+            for query, point in zip((address_from, address_to), extract_coords_from_yandex_url(page.url)):
+                if COORDS.fullmatch(query.strip()):
+                    lat, lon = map(float, query.split(","))
+                    if not point or haversine_km(lat, lon, *point) > 1:
+                        raise RuntimeError("Яндекс Карты — координаты точки маршрута не совпали с заданными")
             if not distance:
                 await self._dump_debug(page)
                 raise RuntimeError("Не удалось распознать километраж (см. output/debug_error.png).")
@@ -419,7 +559,7 @@ class YandexRouteService:
                 "distance_km": dist_km,
                 "recommended_transport": recommend_transport_by_rule(dist_km),
                 "duration": duration,
-                "yandex_url": route_url,
+                "yandex_url": page.url if all(extract_coords_from_yandex_url(page.url)) else route_url,
                 "image_file": filename,
             }
         except Exception:
@@ -428,6 +568,22 @@ class YandexRouteService:
         finally:
             self._last_request_ts = time.monotonic()
             await context.close()
+
+    async def _tariff(self, start, end):
+        key = start["code"], end["code"]
+        if key not in self._tariffs:
+            await asyncio.sleep(1)
+            try:
+                self._tariffs[key] = await asyncio.to_thread(tariff_preview, start, end)
+            except urllib.error.HTTPError as error:
+                if error.code not in (500, 502, 503, 504):
+                    raise
+                await asyncio.sleep(3)
+                self._tariffs[key] = await asyncio.to_thread(tariff_preview, start, end)
+            except (KeyError, ValueError, TypeError):
+                # If FreiCON changes the response format, keep the page-based calculation.
+                self._tariffs[key] = await self._build_rail_unlocked(start, end)
+        return self._tariffs[key]
 
     async def _build_rail_unlocked(self, station_from: dict, station_to: dict) -> dict:
         await self._ensure_browser()
@@ -453,7 +609,7 @@ class YandexRouteService:
 
         try:
             print(f"[ЖД] Строю маршрут на FreiCON: {station_from['name']} ({from_code}) -> {station_to['name']} ({to_code})")
-            await page.goto(rail_url, wait_until="domcontentloaded", timeout=35000)
+            await open_provider(page, "FreiCON (ЖД)", rail_url, timeout=35000)
             try:
                 await page.wait_for_load_state("networkidle", timeout=12000)
             except Exception:
@@ -462,7 +618,7 @@ class YandexRouteService:
 
             # Если расчёт не запустился сам по query-параметрам — нажимаем кнопку Выполнить / Рассчитать
             body_text = await page.locator("body").inner_text()
-            if not RAIL_DISTANCE.search(body_text):
+            if not displayed_tariff(body_text):
                 calc_btn = page.locator("button:visible").filter(
                     has_text=re.compile(r"Выполнить|Рассчитать", re.I)
                 ).first
@@ -474,20 +630,8 @@ class YandexRouteService:
                 await asyncio.sleep(0.6)
                 body_text = await page.locator("body").inner_text()
 
-                # Ищем итоговое расстояние в тексте результата
-                m_total = re.search(
-                    rf"(?:Всего|Итого|Общее\s+расстояние|Тарифное\s+расстояние)[^\d\n]{{0,40}}({DISTANCE_NUMBER})\s*км",
-                    body_text,
-                    re.I,
-                )
-                if m_total:
-                    rail_km = distance_number(m_total[1])
-                    break
-
-                # Запасной поиск по всем числам с "км" (кроме нулей)
-                nums = [distance_number(x) for x in RAIL_DISTANCE.findall(body_text)]
-                if nums and max(nums) > 5 and ("маршрут" in body_text.lower() or "станц" in body_text.lower()):
-                    rail_km = max(nums)
+                rail_km = displayed_tariff(body_text)
+                if rail_km:
                     break
 
             if rail_km is None:
@@ -575,7 +719,11 @@ class YandexRouteService:
         async with self._lock:
             return await self._build_auto_unlocked(address_from, address_to)
 
-    async def build_combined_route(self, address_from: str, address_to: str, *, full_route=False) -> dict:
+    async def build_combined_route(self, address_from: str, address_to: str, *, full_route=False, progress=None) -> dict:
+        def stage(label):
+            if progress:
+                progress(label)
+        stage("Яндекс Карты · автомобильный путь")
         async with self._lock:
             try:
                 auto_res = await self._build_auto_unlocked(address_from, address_to)
@@ -605,23 +753,15 @@ class YandexRouteService:
             if dist_km > 200:
                 result["mode"] = "compare" if dist_km <= 500 else "rail_priority"
 
+                stage("Поиск грузовых станций в локальном справочнике")
                 c1, c2 = extract_coords_from_yandex_url(auto_res["yandex_url"])
-                if not c1:
-                    c1 = await self.station_finder.geocode_fallback(address_from)
-                if not c2:
-                    c2 = await self.station_finder.geocode_fallback(address_to)
-
                 if c1 and c2:
                     errors: list[str] = []
                     candidates = []
                     for point, label in ((c1, "отправления"), (c2, "назначения")):
-                        try:
-                            stations = await self.station_finder.regional_candidates(*point, limit=3)
-                            if not stations:
-                                errors.append(f"В районе {label} нет подтверждённых грузовых станций в радиусе 80 км")
-                        except StationLookupError as error:
-                            stations = []
-                            errors.append(f"Район {label}: {error}")
+                        stations = await self.station_finder.regional_candidates(*point, limit=3)
+                        if not stations:
+                            errors.append(f"В справочнике FreiCON в радиусе 80 км от точки {label} нет подходящих грузовых станций. Проверьте точку на карте")
                         candidates.append(stations)
                     from_candidates, to_candidates = candidates
                     rail_options = []  # (rail_km, st_from, st_to, rail_res)
@@ -630,10 +770,15 @@ class YandexRouteService:
                             if st_from["code"] == st_to["code"]:
                                 continue
                             try:
-                                rail_res = await self._build_rail_unlocked(st_from, st_to)
+                                stage("FreiCON · расстояние по ЖД")
+                                if full_route:
+                                    rail_res = await self._tariff(st_from, st_to)
+                                else:
+                                    rail_res = await self._build_rail_unlocked(st_from, st_to)
                                 rail_options.append((rail_res["rail_distance_km"], st_from, st_to, rail_res))
                             except Exception as e:
                                 errors.append(f"{st_from['name']} ({st_from['code']}) → {st_to['name']} ({st_to['code']}): {e}")
+                    finalists = []
                     best = None  # (total_km, st_from, st_to, rail_res, legs)
                     if rail_options:
                         rail_options.sort(key=lambda x: x[0])
@@ -646,6 +791,7 @@ class YandexRouteService:
                                 break  # автоучастки строим не более чем для трёх лучших пар
                             tried += 1
                             try:
+                                stage("Яндекс Карты · подъезды к станциям")
                                 origin_station = f"{st_from['lat']}, {st_from['lon']}"
                                 destination_station = f"{st_to['lat']}, {st_to['lon']}"
                                 first = await self._build_auto_unlocked(address_from, origin_station)
@@ -658,18 +804,27 @@ class YandexRouteService:
                                     auto_leg(last, rail_res["rail_station_to"], address_to),
                                 ]
                                 total_km = round(sum(leg["km"] for leg in legs), 2)
-                                if best is None or total_km < best[0]:
-                                    best = (total_km, st_from, st_to, rail_res, legs)
+                                finalists.append((total_km, st_from, st_to, rail_res, legs))
                             except Exception as e:
                                 errors.append(f"автоучастки {st_from['name']} ({st_from['code']}) → {st_to['name']} ({st_to['code']}): {e}")
+                    for total, start, end, quote, legs in sorted(finalists, key=lambda entry: entry[0]):
+                        try:
+                            stage("FreiCON · проверка выбранного маршрута и снимок карты")
+                            confirmed = await self._build_rail_unlocked(start, end)
+                            if confirmed["rail_distance_km"] != quote["rail_distance_km"]:
+                                raise ValueError("Километраж на карте отличается от расчёта FreiCON")
+                            legs[1]["image"] = confirmed["rail_image_file"]
+                            best = (total, start, end, confirmed, legs)
+                            break
+                        except Exception as error:
+                            errors.append(f"FreiCON {start['code']} → {end['code']} — {error}")
                     if best is not None:
                         total_km, st_from, st_to, rail_res, legs = best
                         result.update(rail_res)
                         if full_route:
                             result["combined_legs"] = legs
                             result["combined_distance_km"] = total_km
-                            if any(station.get("source") in ("OSM", "directory") for station in (st_from, st_to)):
-                                result["station_note"] = "Грузовые признаки станций получены из справочников; возможность конкретной перевозки требует подтверждения."
+                            result["station_note"] = "Станции подобраны по справочнику FreiCON. Уточните возможность приёма конкретного груза."
                             rail_km = total_km
                         else:
                             rail_km = rail_res["rail_distance_km"]
@@ -685,13 +840,13 @@ class YandexRouteService:
                                 f"Приоритет {transport_name}: {rail_km} км (для справки Авто: {dist_km} км)"
                             )
                     else:
-                        detail = "; ".join(errors) if errors else "нет грузовых станций в радиусе 80 км"
+                        detail = "; ".join(errors) if errors else "для обеих точек найдена одна и та же станция"
                         result["rail_error"] = detail
                         result["comparison_summary"] = f"Авто: {dist_km} км | ЖД не собран: {detail}"
                 else:
-                    result["rail_error"] = "Не удалось определить координаты для подбора ЖД-станции"
-                    result["comparison_summary"] = (
-                        f"Авто: {dist_km} км | Не удалось определить координаты для подбора ЖД-станции"
-                    )
+                    missing = " и ".join(label for point, label in ((c1, "отправления"), (c2, "назначения")) if not point)
+                    result["rail_error"] = (f"Яндекс Карты не вернули координаты точки {missing}. "
+                                            "Уточните адрес или укажите широту и долготу")
+                    result["comparison_summary"] = f"Авто: {dist_km} км | {result['rail_error']}"
 
             return result
