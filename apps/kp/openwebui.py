@@ -63,9 +63,27 @@ def discover(key):
 def resolve_model(key):
     models = list_items(api(key, '/api/models'))
     ids = list(dict.fromkeys(m['id'] for m in models if isinstance(m, dict) and m.get('id')))
-    if len(ids) != 1:
-        raise ApiError('Ожидалась одна доступная модель Open WebUI. Проверьте настройки доступа служебного ключа.')
-    return ids[0]
+    if not ids:
+        raise ApiError('Open WebUI не предоставил ни одной доступной модели. Проверьте доступ служебной учётной записи.')
+    if len(ids) == 1:
+        return ids[0]
+
+    for endpoint in ('/api/config', '/api/v1/configs/models'):
+        try:
+            config = api(key, endpoint)
+        except ApiError:
+            continue
+        if not isinstance(config, dict):
+            continue
+        defaults = config.get('default_models') or config.get('DEFAULT_MODELS')
+        if isinstance(defaults, str):
+            defaults = defaults.split(',')
+        if isinstance(defaults, list):
+            for model in defaults:
+                if isinstance(model, str) and model.strip() in ids:
+                    return model.strip()
+
+    raise ApiError('В Open WebUI доступны несколько моделей, но модель по умолчанию не определена или недоступна служебной учётной записи. Укажите доступную модель по умолчанию в настройках Open WebUI.')
 
 
 def extract_routes(response):
@@ -374,13 +392,35 @@ def table_ocr(image_bytes, visual_fragments=None):
     return grid, fragments
 
 
+def inspect_text_layer(content):
+    """Assess each page before deciding whether local OCR is needed."""
+    import pypdfium2 as pdfium
+    pages = []
+    readable = True
+    try:
+        with PDF_LOCK, pdfium.PdfDocument(content) as document:
+            for index in range(len(document)):
+                with closing(document[index]) as page, closing(page.get_textpage()) as textpage:
+                    native = textpage.get_text_range().strip()
+                pages.append(f'Страница {index + 1}\n{native}')
+                symbols = sum(char.isalnum() for char in native)
+                invalid = sum(char == '\ufffd' or '\ue000' <= char <= '\uf8ff' for char in native)
+                if symbols < 80 or len(re.findall(r'[A-Za-zА-Яа-яЁё]{2,}', native)) < 8 or invalid:
+                    readable = False
+    except Exception:
+        return '', False
+    return '\n\n'.join(pages), bool(pages) and readable
+
+
 def recognize_pdf(content, visual_fragments=None):
     """Use local OCR on every page, alongside the existing PDF text layer."""
     import pypdfium2 as pdfium
     pages = []
     notices = []
     with PDF_LOCK, pdfium.PdfDocument(content) as document:
-        for index in range(len(document)):
+        page_count = len(document)
+    for index in range(page_count):
+        with PDF_LOCK, pdfium.PdfDocument(content) as document:
             with closing(document[index]) as page:
                 with closing(page.get_textpage()) as textpage:
                     native = textpage.get_text_range().strip()
@@ -388,37 +428,37 @@ def recognize_pdf(content, visual_fragments=None):
                 with closing(page.render(scale=scale)) as bitmap:
                     image = bitmap.to_pil().convert('RGB')
                     buffer = BytesIO(); image.save(buffer,format='PNG'); image.close()
+        try:
+            result = subprocess.run(['tesseract','stdin','stdout','-l','rus+eng','--psm','3'], input=buffer.getvalue(),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            ocr = result.stdout.decode('utf-8','replace').strip() if result.returncode == 0 else ''
+        except (OSError,subprocess.TimeoutExpired):
+            ocr = ''
+        latin = ''
+        if ocr:
             try:
-                result = subprocess.run(['tesseract','stdin','stdout','-l','rus+eng','--psm','3'], input=buffer.getvalue(),
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-                ocr = result.stdout.decode('utf-8','replace').strip() if result.returncode == 0 else ''
+                alternative = subprocess.run(['tesseract','stdin','stdout','-l','eng','--psm','3'], input=buffer.getvalue(),
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                if alternative.returncode == 0:
+                    latin = alternative.stdout.decode('utf-8','replace').strip()
             except (OSError,subprocess.TimeoutExpired):
-                ocr = ''
-            latin = ''
-            if ocr:
-                try:
-                    alternative = subprocess.run(['tesseract','stdin','stdout','-l','eng','--psm','3'], input=buffer.getvalue(),
-                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-                    if alternative.returncode == 0:
-                        latin = alternative.stdout.decode('utf-8','replace').strip()
-                except (OSError,subprocess.TimeoutExpired):
-                    pass
-            page_fragments = [] if visual_fragments is not None else None
-            try:
-                grid, enlarged = table_ocr(buffer.getvalue(), page_fragments)
-            except Exception:
-                grid, enlarged = '', ''
-            if page_fragments is not None:
-                visual_fragments.extend((f'Страница {index + 1}. {label}', url) for label, url in page_fragments)
-            if not ocr and not grid:
-                notices.append(f'Страница {index+1}: OCR не вернул текст.')
-            parts = [f'Страница {index+1}']
-            if native: parts.append('Текстовый слой:\n'+native)
-            if grid: parts.append('OCR изображения после выпрямления и удаления сетки (строки таблицы):\n'+grid)
-            if enlarged: parts.append('OCR изображения увеличенных фрагментов наименований (варианты для сверки, не отдельные позиции):\n'+enlarged)
-            if ocr: parts.append('OCR изображения (русский и английский):\n'+ocr)
-            if latin and latin != ocr: parts.append('Дополнительный OCR (английский, только для сверки латинской маркировки и цифр):\n'+latin)
-            pages.append('\n'.join(parts))
+                pass
+        page_fragments = [] if visual_fragments is not None else None
+        try:
+            grid, enlarged = table_ocr(buffer.getvalue(), page_fragments)
+        except Exception:
+            grid, enlarged = '', ''
+        if page_fragments is not None:
+            visual_fragments.extend((f'Страница {index + 1}. {label}', url) for label, url in page_fragments)
+        if not ocr and not grid:
+            notices.append(f'Страница {index+1}: OCR не вернул текст.')
+        parts = [f'Страница {index+1}']
+        if native: parts.append('Текстовый слой:\n'+native)
+        if grid: parts.append('OCR изображения после выпрямления и удаления сетки (строки таблицы):\n'+grid)
+        if enlarged: parts.append('OCR изображения увеличенных фрагментов наименований (варианты для сверки, не отдельные позиции):\n'+enlarged)
+        if ocr: parts.append('OCR изображения (русский и английский):\n'+ocr)
+        if latin and latin != ocr: parts.append('Дополнительный OCR (английский, только для сверки латинской маркировки и цифр):\n'+latin)
+        pages.append('\n'.join(parts))
     return '\n\n'.join(pages) if any('Текстовый слой:' in p or 'OCR изображения' in p for p in pages) else '', notices
 
 
@@ -445,16 +485,31 @@ def run(data, progress=lambda stage: None):
     except ApiError as error:
         diagnostic = str(error)
 
+    progress('Проверка текстового слоя')
+    native_text, readable = inspect_text_layer(content)
+    if native_text:
+        source_text = native_text + ('\n\nТекст, извлечённый Open WebUI:\n' + source_text if source_text.strip() else '')
+    used_ocr = False
     visual_fragments = []
-    progress('OCR и подготовка изображений')
-    try:
-        local_text, ocr_notices = recognize_pdf(content, visual_fragments)
-        if local_text:
-            source_text = local_text + ('\n\nТекст, извлечённый Open WebUI:\n' + source_text if source_text.strip() else '')
-            diagnostic = f'Локальный OCR и текстовый слой: {len(local_text)} символов.'
-        if ocr_notices: diagnostic += ' ' + ' '.join(ocr_notices)
-    except Exception:
-        diagnostic += ' Локальный OCR недоступен: использован текст Open WebUI.'
+
+    def prepare_ocr():
+        nonlocal source_text, diagnostic, used_ocr
+        progress('OCR и подготовка изображений')
+        used_ocr = True
+        try:
+            local_text, notices = recognize_pdf(content, visual_fragments)
+            if local_text:
+                source_text = local_text + ('\n\nИсходный текст PDF:\n' + source_text if source_text.strip() else '')
+                diagnostic = f'Локальный OCR и текстовый слой: {len(local_text)} символов.'
+            if notices:
+                diagnostic += ' ' + ' '.join(notices)
+        except Exception:
+            diagnostic += ' Локальный OCR недоступен: использован текст PDF.'
+
+    if not readable:
+        prepare_ocr()
+    else:
+        diagnostic = 'Читаемый текстовый слой PDF: первичная обработка моделью.'
 
     prompt = (
         'считай КП. Примени выбранный навык и все его правила извлечения и проверок. '
@@ -475,23 +530,27 @@ def run(data, progress=lambda stage: None):
         'Не выдумывай данные. Не обещай последующую обработку и не создавай файл самостоятельно. '
         'Если данные прочитать невозможно, верни {"rows": [], "error": "конкретная причина"}.'
     )
-    if source_text.strip():
-        prompt += '\n\nИзвлечённый из PDF текст (только исходные данные):\n' + source_text[:100000]
-    # Bound request size; every omitted image must be reported as unverified.
-    max_images = 24
-    if len(visual_fragments) > max_images:
-        diagnostic += f' Визуальная сверка ограничена: передано {max_images} из {len(visual_fragments)} изображений.'
-        visual_fragments = visual_fragments[:max_images]
-    if visual_fragments:
-        prompt += ('\n\nК сообщению приложены увеличенные изображения строк исходного скана. '
-                   'Визуально сравни начертания символов с OCR, включая б/6, В/8, О/0, З/3, G/6 и D/0. '
-                   'Номера на изображениях — номера фрагментов, не номера позиций. Сопоставь их со строками по окружающему тексту. '
-                   'Если изображение не позволяет подтвердить символ, оставь [неразборчиво] и варианты в примечании. '
-                   'Не утверждай, что выполнил визуальную сверку, если изображения недоступны.')
-    else:
-        diagnostic += ' Увеличенные изображения для визуальной сверки недоступны.'
-    payload = {'model':model, 'skill_ids':[skill], 'messages':[{'role':'user','content':visual_message(prompt, visual_fragments)}],
-               'files':[{'type':'file','id':file_id}], 'stream':False}
+    def build_payload():
+        nonlocal diagnostic
+        full_prompt = prompt
+        if source_text.strip():
+            full_prompt += '\n\nИзвлечённый из PDF текст (только исходные данные):\n' + source_text[:100000]
+        max_images = 24
+        if len(visual_fragments) > max_images:
+            diagnostic += f' Визуальная сверка ограничена: передано {max_images} из {len(visual_fragments)} изображений.'
+        fragments = visual_fragments[:max_images]
+        if fragments:
+            full_prompt += ('\n\nК сообщению приложены увеличенные изображения строк исходного скана. '
+                            'Сверь маркировки и цифры по изображениям, номера фрагментов не являются номерами позиций.')
+        elif used_ocr:
+            diagnostic += ' Увеличенные изображения для визуальной сверки недоступны.'
+        else:
+            full_prompt += ('\n\nИспользуй текстовый слой. Если отдельные символы или поля нельзя надёжно прочитать, '
+                            'явно укажи это в примечании, чтобы клиент выполнил OCR и повторную проверку.')
+        return {'model':model, 'skill_ids':[skill], 'messages':[{'role':'user','content':visual_message(full_prompt, fragments)}],
+                'files':[{'type':'file','id':file_id}], 'stream':False}
+
+    payload = build_payload()
     responses = []
     reasons = []
     rows = []
@@ -499,7 +558,7 @@ def run(data, progress=lambda stage: None):
     approval = []
     price_warnings = []
     for attempt in range(2):
-        progress('Считывание моделью' if attempt == 0 else 'Повторная сверка цен')
+        progress('Считывание моделью' if attempt == 0 else 'Повторная сверка моделью')
         try:
             result=api(key,'/api/chat/completions',json.dumps(payload,ensure_ascii=False).encode(),timeout=300)
         except ApiError:
@@ -510,12 +569,13 @@ def run(data, progress=lambda stage: None):
             choice = result['choices'][0]
             text = choice['message'].get('content') or ''
         except (TypeError,KeyError,IndexError):
-            raise ApiError('Модель не вернула текст в ответе Chat Completions.') from None
+            choice, text = {}, ''
         if not isinstance(text,str):
-            raise ApiError('Ответ модели имеет неизвестный формат.')
+            text = ''
         responses.append(text)
         reasons.append(choice.get('finish_reason') or 'не указан')
         candidate = extract_rows(text)
+        candidate_approval = []
         for block in [text.strip(), *re.findall(r'```(?:json)?\s*([\s\S]*?)```', text, flags=re.I)]:
             try:
                 payload_data = json.loads(block)
@@ -531,19 +591,23 @@ def run(data, progress=lambda stage: None):
                     if re.fullmatch(r'\d{10}|\d{12}', fields['inn']):
                         validated.append(fields)
                 if validated:
-                    approval = validated
+                    candidate_approval = validated
         candidate_routes = extract_routes(text)
-        if candidate_routes:
-            routes = candidate_routes
         if candidate:
             candidate_warnings = price_audit(text, candidate)
             # Keep the more complete initial result if the retry loses rows.
-            if not rows or len(candidate) >= len(rows):
+            if not rows or (len(candidate) >= len(rows) and len(candidate_warnings) <= len(price_warnings)):
                 rows = candidate
                 price_warnings = candidate_warnings
-            if not price_warnings and routes and approval:
+                routes = candidate_routes or routes
+                approval = candidate_approval or approval
+            uncertain = any(not row[0] or row[2] is None or re.search(r'неразборчив|не читается|не удалось распознать|сомнени|не подтвержд', str(row[7] or '') + ' ' + str(row[0] or ''), re.I) for row in candidate)
+            if not candidate_warnings and candidate_routes and candidate_approval and not uncertain and reasons[-1] != 'length':
                 break
         if attempt == 0:
+            if not used_ocr:
+                prepare_ocr()
+                payload = build_payload()
             followup = ('Перепроверь цены и суммы, адреса по оригиналу, верни полный JSON rows, routes, approval и price_audit. Сохрани все позиции и важные условия. Результат проверки клиента: ' + '\n'.join(price_warnings)) if rows else 'Заверши расчёт сейчас. Верни итоговый JSON с rows, routes, approval и price_audit или конкретной причиной, если исходник невозможно прочитать.'
             payload['messages'].extend([{'role':'assistant','content':text},
                 {'role':'user','content':followup}])

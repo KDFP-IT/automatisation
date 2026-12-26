@@ -64,6 +64,8 @@ services:
     environment:
       OPENWEBUI_API_KEY: ${OPENWEBUI_API_KEY:-}
       OPENWEBUI_SKILL: ${OPENWEBUI_SKILL:--2}
+      KP_FILE_WORKERS: ${KP_FILE_WORKERS:-4}
+      OMP_THREAD_LIMIT: "1"
     volumes:
       - kp-approval-data:/approval-data
     dns:
