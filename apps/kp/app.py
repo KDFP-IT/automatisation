@@ -88,7 +88,15 @@ def reserve(owner, data, files):
     shared = data.get('route_destination', '')
     if not isinstance(shared, str) or len(shared) > 400 or not shared.isprintable():
         raise ow.ApiError('Проверьте адрес объекта — одна строка до 400 символов.')
-    key = key_for(data)
+    key = SERVER_KEY
+    seen = {}
+    warnings = []
+    for file in files:
+        digest = hashlib.sha256(base64.b64decode(file['pdf'],validate=True)).digest()
+        if digest in seen:
+            warnings.append(f"Одинаковые PDF «{seen[digest]}» и «{file['name']}». При сверке итогов учитывайте повтор.")
+        else:
+            seen[digest] = file['name']
     with LOCK:
         now = time.monotonic()
         for identifier, job in list(JOBS.items()):
@@ -101,8 +109,8 @@ def reserve(owner, data, files):
         identifier = uuid4().hex
         job = {'route_destination':shared.strip(),'id':identifier,'owner':owner,'model':'','skill':SKILL,'busy':True,'stage':'Ожидание обработки','done':0,'total':len(files),
                'stop_requested':False,'operation':'files','started_at':time.time(),'pending_message':'',
-               'rows':[],'sources':[],'warnings':[],'history':[],'raw':'','error':'','revision':0,'updated':now,
-               'documents':[{'name':file['name'],'state':'pending','stage':'В очереди','rows':[],'routes':[]} for file in files]}
+               'rows':[],'sources':[],'warnings':warnings,'history':[],'raw':'','error':'','revision':0,'updated':now,
+               'drafts':{},'documents':[{'name':file['name'],'state':'pending','stage':'В очереди','rows':[],'routes':[]} for file in files]}
         JOBS[identifier] = job
         POOL.submit(process, job, key, files)
     return identifier
@@ -118,7 +126,21 @@ def process_file(job, key, index, file):
             document['stage'] = stage
     try:
         progress('Подготовка')
-        result = ow.run({'key':key,'model':job['model'],'skill':job['skill'],**file}, progress)
+        try:
+            if not job['model']:
+                raise ow.ApiError('Модель недоступна')
+            result = ow.run({'key':key,'model':job['model'],'skill':job['skill'],**file}, progress)
+        except (ow.ApiError, TimeoutError, ConnectionError):
+            draft, missing = ow.local_draft(base64.b64decode(file['pdf'],validate=True),progress)
+            progress('Сохраняем текст')
+            with LOCK:
+                job['drafts'][index] = draft
+                document.update(state='complete',stage='Текст для проверки',draft=True)
+                warning = 'Модель не обработала КП. В отдельном Excel доступен текст без проверки цен и НДС. В сводную таблицу он не включён.'
+                if missing:
+                    warning += ' Проверьте страницы ' + ', '.join(map(str,missing))
+                job['warnings'].append(f"{file['name']}: {warning}")
+            return None
     except ProcessingStopped:
         with LOCK:
             document['state'] = 'cancelled'
@@ -143,7 +165,7 @@ def process_file(job, key, index, file):
         job['warnings'].extend(f"{file['name']}: {warning}" for warning in result.get('price_warnings', []))
         if not result['rows']:
             job['warnings'].append(f"{file['name']}: результат не распознан. {result['diagnostic']}")
-        elif any(marker in result['diagnostic'] for marker in ('OCR не вернул текст', 'Локальный OCR недоступен', 'Увеличенные изображения', 'Визуальная сверка ограничена')):
+        elif any(marker in result['diagnostic'] for marker in ('не удалось прочитать текст на изображении', 'Распознавание изображений недоступно', 'Увеличенные изображения', 'Визуальная сверка ограничена')):
             job['warnings'].append(f"{file['name']}: {result['diagnostic']}")
         elif not result['source_text'].strip():
             job['warnings'].append(f"{file['name']}: текст PDF не подтверждён сервером. Сверьте строки с оригиналом.")
@@ -194,7 +216,10 @@ def process(job,key,files):
             if job['stop_requested']:
                 return
             job['stage'] = 'Подключение к модели'
-        model = ow.resolve_model(key)
+        try:
+            model = ow.resolve_model(key) if key else ''
+        except (ow.ApiError, TimeoutError, ConnectionError):
+            model = ''
         with LOCK: job['model'] = model
         with LOCK:
             if job['stop_requested']:
@@ -330,10 +355,12 @@ def document_filename(document, index=None):
     return f'{index + 1:02d} — {stem}.xlsx' if index is not None else f'{stem} — материалы.xlsx'
 
 
-def document_archive(documents):
+def document_archive(documents,drafts=None):
     buffer = BytesIO()
     with ZipFile(buffer, 'w', compression=ZIP_DEFLATED) as archive:
         for index, document in enumerate(documents):
+            if index in (drafts or {}):
+                archive.writestr(Path(document_filename(document,index)).stem+' — текст для проверки.xlsx',drafts[index])
             if document['rows']:
                 archive.writestr(document_filename(document, index), ow.excel(document['rows']))
             if document.get('routes'):
@@ -358,7 +385,7 @@ class Handler(BaseHTTPRequestHandler):
         if not job or job['owner']!=self.owner(): return None
         return job
     def public_job(self, job):
-        return json.loads(json.dumps({k:v for k,v in job.items() if k not in ('owner','sources','raw','updated')},ensure_ascii=False))
+        return json.loads(json.dumps({k:v for k,v in job.items() if k not in ('owner','sources','raw','updated','drafts')},ensure_ascii=False))
     def do_GET(self):
         path=urlsplit(self.path).path
         if path=='/kp/api/health': return self.reply(200,{'status':'ok'})
@@ -394,15 +421,20 @@ class Handler(BaseHTTPRequestHandler):
                 job=self.get_job(parts[3])
                 if job:
                     data=self.public_job(job)
+                    drafts=dict(job.get('drafts',{}))
             if not job: return self.reply(404,{'error':'Задание недоступно.'})
+            if len(parts)==6 and parts[4]=='draft' and parts[5].isdigit() and int(parts[5]) in drafts:
+                index=int(parts[5])
+                name=Path(document_filename(data['documents'][index],index)).stem+' — текст для проверки.xlsx'
+                return self.reply(200,drafts[index],'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',name)
             if len(parts)==5 and parts[4]=='xlsx':
                 if not data['rows'] or not data['revision']: return self.reply(409,{'error':'Общая таблица ещё не готова. Можно скачать обработанные КП по отдельности.'})
                 name = document_filename(data['documents'][0]) if data['total']==1 else 'КП — сводная таблица.xlsx'
                 if data['revision'] > 1: name = f'{Path(name).stem} — версия {data["revision"]}.xlsx'
                 return self.reply(200,ow.excel(data['rows']),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',name)
             if len(parts)==5 and parts[4]=='archive':
-                if not any(d['rows'] for d in data['documents']): return self.reply(409,{'error':'Нет готовых КП.'})
-                return self.reply(200,document_archive(data['documents']),'application/zip','КП — отдельные таблицы.zip')
+                if not drafts and not any(d['rows'] for d in data['documents']): return self.reply(409,{'error':'Нет готовых КП.'})
+                return self.reply(200,document_archive(data['documents'],drafts),'application/zip','КП — отдельные таблицы.zip')
             if len(parts)==5 and parts[4]=='approval':
                 records = [{'filename': d['name'], 'sha256': d.get('sha256',''), 'suppliers': d.get('approval',[])} for d in data['documents'] if d.get('sha256')]
                 return self.reply(200,json.dumps({'schema':1,'documents':records},ensure_ascii=False).encode(),'application/json','КП — поставщики.json')

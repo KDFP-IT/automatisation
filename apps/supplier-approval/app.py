@@ -9,6 +9,63 @@ import price_zones
 LIMIT=150*1024*1024
 SLOTS=BoundedSemaphore(1)
 
+def duplicate_check(pdfs):
+    # Partial page matches must never remove a file.
+    import hashlib
+    import re
+    from collections import defaultdict
+    import pypdfium2 as pdfium
+
+    groups = defaultdict(list)
+    cache = {}
+    repeats = []
+    failed = []
+    for index, (_, data) in enumerate(pdfs):
+        digest = hashlib.sha256(data).digest()
+        if digest not in cache:
+            pages = defaultdict(list)
+            keys = []
+            try:
+                with pdfium.PdfDocument(data) as document:
+                    for n in range(len(document)):
+                        page = document[n]
+                        try:
+                            text = ' '.join(page.get_textpage().get_text_range().split())
+                            # A scan can have only the supplier's contact details as selectable text.
+                            if len(text) >= 400 and re.search(r'цена|сумма|стоимость|руб|итого|ндс|предложени', text, re.I) and len(re.findall(r'\d', text)) >= 12:
+                                fingerprint = ('text', hashlib.sha256(text.encode()).digest())
+                            else:
+                                # Bound rendering cost on plans and scans. No OCR or network calls.
+                                w, h = page.get_size()
+                                bitmap = page.render(scale=min(2, 1200 / max(w, h)), grayscale=True)
+                                pixels = bitmap.to_pil()
+                                fingerprint = ('image', pixels.size, hashlib.sha256(pixels.tobytes()).digest())
+                                if pixels.getextrema()[0] > 240:
+                                    keys.append(fingerprint)
+                                    continue
+                            keys.append(fingerprint)
+                            pages[fingerprint].append(n + 1)
+                        finally:
+                            page.close()
+                if not keys:
+                    raise ValueError('Пустой PDF')
+                cache[digest] = (tuple(keys), [v for v in pages.values() if len(v)>1])
+            except Exception:
+                # A damaged or encrypted file can still be matched byte for byte.
+                cache[digest] = (digest, [])
+        key, repeated = cache[digest]
+        if isinstance(key, bytes):
+            failed.append(index)
+        groups[key].append((index, digest))
+        repeats.extend({'index': index, 'pages': numbers} for numbers in repeated)
+    return {
+        'groups': [{'indices': [i for i, _ in items],
+                    'exact': len({d for _, d in items}) == 1}
+                   for items in groups.values() if len(items) > 1],
+        'pages': repeats, 'unreadable': failed
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     def send(self,status,data,mime='application/json',filename=None):
         if mime=='application/json':
@@ -58,12 +115,22 @@ class Handler(BaseHTTPRequestHandler):
                 pdfs,manifest,reference=[],{},None
             if mode=='marks' and not pdfs:
                 raise ValueError('Загрузите КП в PDF.')
+            if self.path.endswith('/preview') and mode=='marks' and len(pdfs)==1:
+                from approval import approved_pdf
+                result=analyze(data,overrides,zone,manifest,enrich_addresses=False,region_override=request.get('region',''))
+                filename,pdf=pdfs[0]
+                output,_=approved_pdf(pdf,result['suppliers'],request.get('role',''),request.get('name',''),manifest,filename,request.get('choices',{}).get('0'))
+                return self.send(200,output,'application/pdf')
             if self.path.endswith('/analyze'):
                 result=analyze(data,overrides,zone,manifest,reference,pdfs,enrich_addresses=mode!='marks',region_override=request.get('region',''))
+                if mode=='marks' and request.get('preview'):
+                    from approval import plan
+                    result['duplicates']=duplicate_check(pdfs)
+                    result['plan']=list(plan(pdfs,result['suppliers'],request.get('role',''),request.get('name',''),manifest,request.get('choices',{})))
                 result.pop('suppliers')
                 return self.send(200,result)
             if self.path.endswith('/generate'):
-                result,doc,archive,report=generate(data,pdfs,overrides,zone,request.get('role',''),request.get('name',''),manifest,reference,mode=mode,letter=base64.b64decode(request['letter_docx'],validate=True) if request.get('letter_docx') and mode=='table' else None,region_override=request.get('region',''))
+                result,doc,archive,report=generate(data,pdfs,overrides,zone,request.get('role',''),request.get('name',''),manifest,reference,mode=mode,choices=request.get('choices'),letter=base64.b64decode(request['letter_docx'],validate=True) if request.get('letter_docx') and mode=='table' else None,region_override=request.get('region',''))
                 return self.send(200,{'docx':base64.b64encode(doc).decode() if doc is not None else None,'zip':base64.b64encode(archive).decode(),'report':report,'warnings':result['warnings']})
             self.send(404,{'error':'Не найдено.'})
         except (ValueError,KeyError,TypeError) as problem:

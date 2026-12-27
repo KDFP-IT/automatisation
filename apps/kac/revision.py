@@ -75,7 +75,7 @@ def footer_numbers(path, start):
             with closing(doc[i - 1]) as page, closing(page.get_textpage()) as text:
                 candidates = []
                 for obj in page.get_objects(filter=[1], max_depth=1):
-                    if obj.get_bounds()[3] > 58:
+                    if obj.get_bounds()[3] > 58 or obj.get_bounds()[0] < page.get_width()-95:
                         continue
                     obj.textpage = text
                     value = obj.extract().strip()
@@ -86,63 +86,415 @@ def footer_numbers(path, start):
     return numbers
 
 
-def plan_revision(path, book, writer, first, last, added, label, notices):
+def contents(path, book):
+    """Match the printed column to live destinations, including wrapped headings."""
+    grouped = {}
+    for page, target, rect in internal_links(book, len(book.pages)):
+        if rect[2] - rect[0] > 100:
+            grouped.setdefault((page, target), []).append(rect)
+    with pdfium.PdfDocument(path) as doc:
+        for i in sorted({key[0] for key in grouped}):
+            with closing(doc[i-1]) as page, closing(page.get_textpage()) as text:
+                digits = []
+                for obj in page.get_objects(filter=[1], max_depth=1):
+                    obj.textpage = text
+                    value = obj.extract().strip()
+                    if value.isdecimal():
+                        digits.append((obj.get_bounds(), int(value)))
+                for (source, target), rects in grouped.items():
+                    if source != i:
+                        continue
+                    for l, b, r, t in sorted(rects, key=lambda a:a[1]):
+                        hits = [(x, v) for (x,y,right,top),v in digits
+                                if b <= (y+top)/2 <= t and r-30 < right <= r+2]
+                        if hits:
+                            yield i, target, max(hits)[1], (r-32,b,r+2,t)
+                            break
+
+
+def verify_revision(path, expected, links):
+    numbers = footer_numbers(path, 1)
+    for i, value in expected.items():
+        if numbers.get(i, (None,))[0] != value:
+            raise ValueError(f"Страница PDF {i}. Не удалось подтвердить номер {value} после правки.")
+    if links:
+        actual = {(i,target,value) for i,target,value,_ in contents(path, PdfReader(path))}
+        for i,target,value in links:
+            if (i,target,value) not in actual:
+                raise ValueError(f"Содержание на странице {i}. Не подтверждён переход на страницу PDF {target} с номером {value}.")
+
+
+def order_warnings(mapping):
+    from kac_names import OFFER_NAME
+    last = {}
+    seen = {}
+    for i, (section, name) in sorted(mapping.items()):
+        if mapping.get(i-1) == (section, name):
+            continue
+        match = OFFER_NAME.match(Path(name).stem)
+        if not match:
+            yield f"Раздел №{section}, стр. {i}. Не удалось определить номер «{name}»."
+            continue
+        number = tuple(map(int,match[1].split(".")))
+        prior = last.get(section)
+        if (section,number) in seen:
+            yield f"Раздел №{section}. Номер КП {match[1]} повторяется на стр. {seen[section,number]} и {i}."
+        elif prior:
+            prev, old = prior
+            if number < prev:
+                yield f"Раздел №{section}, стр. {i}. Нарушен порядок КП. После {old} идёт {match[1]}."
+            elif number[:-1] == prev[:-1] and number[-1] > prev[-1]+1:
+                yield f"Раздел №{section}, стр. {i}. Возможен пропуск между КП {old} и {match[1]}."
+        seen[section,number] = i
+        last[section] = number, match[1]
+
+
+def page_sample(page):
+    # Compare the embedded offer without the KAC letterhead and footer.
+    from PIL import Image, ImageOps
+    width,height=page.get_size()
+    with closing(page.render(scale=950/max(width,height))) as bitmap:
+        image=bitmap.to_pil().convert("L")
+    if not page.get_rotation():
+        boxes=[o.get_bounds() for o in page.get_objects(filter=[3],max_depth=1)]
+        large=[box for box in boxes if (box[2]-box[0])*(box[3]-box[1]) > width*height*.42]
+        if len(large)==1 and len(boxes)<=2 and large[0][1]>70 and large[0][3]<height-35:
+            x,y,r,t=large[0]
+            s=image.width/width
+            image=image.crop((round(x*s),round((height-t)*s),round(r*s),round((height-y)*s)))
+        else:
+            image.paste(255,(int(image.width*.84),int(image.height*.934),image.width,image.height))
+    ink=ImageOps.invert(image).point(lambda v:max(0,v-32))
+    bounds=ink.point(lambda v:255 if v>60 else 0).getbbox()
+    if not bounds:
+        return None
+    return ink.crop(bounds).resize((80,100), Image.Resampling.BOX)
+
+
+def similar(a,b):
+    from PIL import ImageChops,ImageStat
+    if a is None or b is None:
+        return False
+    energy=sum(ImageStat.Stat(im).sum2[0] for im in (a,b))
+    return energy>10000 and ImageStat.Stat(ImageChops.difference(a,b)).sum2[0]<energy*.23
+
+
+def offer_image(page):
+    """Render the commercial offer alone at a bounded resolution."""
+    width, height = page.get_size()
+    boxes = [o.get_bounds() for o in page.get_objects(filter=[3], max_depth=1)]
+    large = [(x,y,r,t) for x,y,r,t in boxes if (r-x)*(t-y) > width*height*.42]
+    crop = (0,0,0,0)
+    if not page.get_rotation() and len(large)==1 and len(boxes)<=2:
+        x,y,r,t = large[0]
+        if y>70 and t<height-35:
+            crop = (max(0,x), y, max(0,width-r), height-t)
+    scale = min(4, 2400/max(width-crop[0]-crop[2],height-crop[1]-crop[3]))
+    with closing(page.render(scale=scale, crop=crop)) as bitmap:
+        return bitmap.to_pil().convert('L')
+
+
+def read_candidate(doc, index):
+    import shutil
+    from PIL import ImageOps
+    from assemble import tesseract_result
+    with closing(doc[index]) as page:
+        image = offer_image(page)
+    bounds = image.point(lambda v: 255 if v<140 else 0).getbbox()
+    if not bounds:
+        return None, []
+    x,y,r,t = bounds
+    normalized = ImageOps.invert(image.crop(bounds).resize((1200,1600)))
+    words = []
+    executable = shutil.which('tesseract')
+    if executable:
+        data = tesseract_result(image, executable, 'rus+eng', '6', 'tsv')
+        for line in data.decode('utf8','replace').splitlines()[1:]:
+            fields = line.split('\t',11)
+            if len(fields)!=12 or fields[0]!='5':
+                continue
+            left,top,w,h = map(int, fields[6:10])
+            value = fields[11].strip(' |')
+            if value and any(c.isalnum() for c in value):
+                words.append(((left-x)/(r-x),(top-y)/(t-y),(left+w-x)/(r-x),
+                              (top+h-y)/(t-y),value))
+    return normalized, words
+
+
+def compare_candidates(old, new):
+    """Require local ink differences as well as a difference in the words."""
+    import re
+    from collections import Counter
+    from PIL import Image, ImageChops, ImageFilter
+    a, left = old
+    b, right = new
+    if not left or not right:
+        return 'uncertain', 'Не удалось прочитать текст для сверки.'
+    def difference(x,y):
+        nearby = y.filter(ImageFilter.MaxFilter(5))
+        return ImageChops.subtract(x,nearby).point(lambda v:255 if v>90 else 0)
+    mask = ImageChops.lighter(difference(a,b),difference(b,a))
+    tiles = mask.resize((50,64), Image.Resampling.BOX)
+    changed = tiles.point(lambda v:255 if v>=4 else 0).getbbox()
+    def tokens(words):
+        return Counter(w.casefold() for *_,w in words if len(w)>1)
+    first, second = tokens(left), tokens(right)
+    common = sum((first & second).values())
+    overlap = 2*common/max(1,sum(first.values())+sum(second.values()))
+    if common<6:
+        return 'uncertain', 'Недостаточно читаемого текста для уверенного сравнения.'
+    if not changed:
+        if overlap>=.65:
+            return 'same','Существенных отличий в тексте и изображении не обнаружено.'
+        return 'uncertain','Текст прочитан по-разному. Сверьте оригиналы.'
+    if overlap<.35:
+        return 'different',''
+    x,y,r,t = changed
+    if r-x>24 or t-y>10:
+        return 'changed','Различаются несколько участков. Проверьте таблицу и реквизиты.'
+    # Use the actual changed ink, not the full tiles crossing adjacent rows.
+    start, end = y*25, t*25
+    ink = mask.crop((x*24,start,r*24,end)).getbbox()
+    center = (start+(ink[1]+ink[3])/2)/1600
+    def nearby(words):
+        return ' '.join(s for l,u,v,d,s in words if
+                        v>x/50-.008 and l<r/50+.008 and u-.002<=center<=d+.002)[:120]
+    before, after = nearby(left), nearby(right)
+    if not before or not after or before==after:
+        return 'uncertain','Внешний вид различается. Проверьте данные на листе.'
+    for title,pattern in (('Дата',r'\b\d{2}[./-]\d{2}[./-]\d{2,4}\b'),
+                          ('Числовое значение',r'(?<![\d.,])\d+[,.]\d{2}\b')):
+        values = [re.findall(pattern,s) for s in (before,after)]
+        if all(len(v)==1 for v in values) and values[0]!=values[1]:
+            return 'changed',f'{title} в книге «{values[0][0]}», в новом PDF «{values[1][0]}».'
+    return 'changed',f'В книге «{before}», в новом PDF «{after}».'
+
+
+def duplicate_pages(path, mapping, first, last):
+    if not mapping:
+        return
+    from functools import lru_cache
+    from collections import defaultdict
+    matches = defaultdict(list)
+    with pdfium.PdfDocument(path.with_name('replacement.pdf')) as doc, pdfium.PdfDocument(path) as book:
+        incoming = []
+        for i in range(len(doc)):
+            with closing(doc[i]) as page:
+                incoming.append(page_sample(page))
+        # Never retain scan data across requests.
+        read = lru_cache(maxsize=6)(read_candidate)
+        for i,(section,name) in sorted(mapping.items()):
+            if first<=i<=last:
+                continue
+            with closing(book[i-1]) as page:
+                sample = page_sample(page)
+            for j,other in enumerate(incoming,1):
+                if not similar(sample,other):
+                    continue
+                state,reason = compare_candidates(read(book,i-1),read(doc,j-1))
+                if state!='different':
+                    matches[section,name].append((i,j,state,reason))
+        read.cache_clear()
+    for (section,name), hits in matches.items():
+        pages = sorted(i for i,v in mapping.items() if v==(section,name))
+        title = f'Раздел №{section}, «{name}»'
+        pairs = [(i,j) for i,j,state,_ in hits if state=='same']
+        if len(incoming)==len(pages) and pairs==list(zip(pages,range(1,len(pages)+1))) and len(pairs)==len(hits):
+            span = str(pages[0]) if len(pages)==1 else f'{pages[0]}–{pages[-1]}'
+            yield f'Вероятный полный дубль. {title}, стр. {span}. Совпали все листы.'
+            continue
+        for i,j,state,reason in hits:
+            message = {'same':'Похожий лист', 'uncertain':'Проверьте сходство',
+                       'changed':'Похожее КП с отличиями'}[state]
+            yield f'{message}. {title}, стр. {i} исходной книги и лист {j} нового PDF. {reason}'
+
+def verify_outline(path, expected=None, targets=None):
+    book=PdfReader(path)
+    mapping=offers(path,book)
+    if expected is not None and mapping!=expected:
+        raise ValueError("После записи изменились границы КП. Проверьте исходную книгу.")
+    actual=[]
+    def visit(items):
+        for entry in items:
+            if isinstance(entry,list):
+                visit(entry)
+            else:
+                index=book.get_destination_page_number(entry)
+                if index is None or not 0<=index<len(book.pages):
+                    raise ValueError(f"Закладка «{entry.title}» ведёт на отсутствующую страницу.")
+                actual.append((entry.title,index+1))
+    visit(book.outline)
+    if targets is not None and actual!=targets:
+        raise ValueError("Не все закладки ведут на нужные страницы.")
+    if mapping:
+        for n,offer in mapping.items():
+            if mapping.get(n-1)!=offer and (Path(offer[1]).stem,n) not in actual:
+                raise ValueError(f"Не подтверждена закладка «{offer[1]}» на стр. {n}.")
+
+
+def rebuild_outline(writer, mapping):
+    """Replace exported field numbers with one destination per commercial offer."""
+    import re
+    if not mapping:
+        return
+    headings = {}
+    groups = {}
+    def visit(items):
+        for entry in items:
+            if isinstance(entry, list):
+                visit(entry)
+                continue
+            title = " ".join(entry.title.split())
+            page = writer.get_destination_page_number(entry)
+            if page is None or page < 0 or not title or title.isdecimal() or page+1 in mapping:
+                continue
+            match = re.search(r'РАЗДЕЛУ\s+КАЦ\s*№\s*(\d+)', title, re.I)
+            if match:
+                groups[match[1]] = page
+            headings.setdefault(page, title)
+    visit(writer.outline)
+    writer.root_object.pop("/Outlines", None)
+    targets = []
+    parents = {}
+    previous = None
+    for i, page in enumerate(writer.pages):
+        if i in headings:
+            targets.append((headings[i],i+1))
+            parents[i] = writer.add_outline_item(headings[i], i)
+        offer = mapping.get(i+1)
+        if offer and offer != previous:
+            section, name = offer
+            parent = groups.setdefault(section, i)
+            if parent not in parents:
+                targets.append((f"Раздел №{section}",i+1))
+                parents[parent] = writer.add_outline_item(f"Раздел №{section}", i)
+            targets.append((Path(name).stem,i+1))
+            writer.add_outline_item(Path(name).stem, i, parent=parents[parent])
+        previous = offer
+    return targets
+
+
+def index_assembled(path, rows, pages):
+    from pypdf import PdfWriter
+    writer = PdfWriter(clone_from=PdfReader(path))
+    mapping = {}
+    for (name, _, _), item in zip(rows, pages, strict=True):
+        n = item['physical']
+        section = str(item['section'])
+        mapping[n] = (section, str(name))
+        writer.pages[n-1][NameObject('/KacSection')] = TextStringObject(section)
+        writer.pages[n-1][NameObject('/KacOffer')] = TextStringObject(str(name))
+    targets = rebuild_outline(writer, mapping)
+    temp = path.with_suffix('.index.pdf')
+    writer.write(temp)
+    verify_outline(temp, mapping, targets)
+    temp.replace(path)
+
+
+def numeral_font(doc):
+    for i in range(min(len(doc), 12)):
+        with closing(doc[i]) as page:
+            for obj in page.get_objects(filter=[1], max_depth=1):
+                if obj.get_font().get_base_name().split('+')[-1] in ('TimesNewRomanPSMT','TimesNewRoman'):
+                    return pdfium.raw.FPDFTextObj_GetFont(obj)
+    return None
+
+
+def plan_revision(path, book, writer, first, last, added, label, notices, expected, links, outline, insertion):
     mapping = offers(path, book)
     offset = added - (last - first + 1)
     selected = {mapping.get(n) for n in range(first, last + 1)}
     old = mapping.get(first) if len(selected) == 1 else None
     if first > last:
         old = mapping.get(last)
+        if insertion == "new":
+            if old and old == mapping.get(first):
+                raise ValueError("Новое КП нельзя вставить между листами одного предложения. Выберите последний лист КП.")
+            old = old or mapping.get(first)
+            if not old or not label:
+                raise ValueError("Не удалось определить раздел. Выберите КП из списка и добавьте файл после него.")
+            if any(mapping.get(i)==(old[0],label) for i in (first,last)):
+                raise ValueError("У соседнего КП такое же имя. Укажите отдельный номер и имя для нового КП.")
+        elif insertion == "continue" and not old:
+            raise ValueError("Выберите лист существующего КП, которое нужно продолжить.")
+    elif added and len(selected)>1 and any(selected):
+        raise ValueError("Для замены выберите листы одного КП.")
     new = {}
     for i, info in mapping.items():
         if not first <= i <= last:
             new[i if i < first else i + offset] = info
     if old:
-        whole = (first > last or mapping.get(first - 1) != old) and mapping.get(last + 1) != old
+        whole = insertion == "new" if first > last else mapping.get(first-1) != old and mapping.get(last+1) != old
         for i in range(first, first + added):
             new[i] = (old[0], label if label and whole else old[1])
     for n, (section, name) in new.items():
         page = writer.pages[n - 1]
         page[NameObject("/KacSection")] = TextStringObject(section)
         page[NameObject("/KacOffer")] = TextStringObject(name)
+    outline.update(expected=new, targets=rebuild_outline(writer, new))
     if notices is None:
+        notices = []
+    if added:
+        notices.extend(duplicate_pages(path,mapping,first,last))
+    notices.extend(order_warnings(new))
+    if not added and old and not any(item[0] == old[0] for item in new.values()):
+        notices.append(f"В разделе №{old[0]} больше нет КП. Проверьте заголовок раздела.")
+    numbers = footer_numbers(path, 1)
+    if len(numbers) < 2:
+        notices.append("Не найдена сквозная нумерация. Для автоматического пересчёта используйте PDF из сборки КАЦ.")
         return {}
-    if not old:
-        notices.append("Выбраны листы без общей метки КП. Проверьте вручную номера страниц и оглавление.")
-        return {}
-    if not added and not any(item[0] == old[0] for item in new.values()):
-        notices.append(f"В разделе №{old[0]} больше нет КП. Заголовок раздела остался в документе. Проверьте, нужен ли он.")
-    start = min(mapping)
-    numbers = footer_numbers(path, start)
-    offsets = {num - i for i, (num, _, _) in numbers.items()}
-    if len(offsets) != 1 or len(numbers) < min(2, len(mapping)) or (len(mapping) == 1 and start not in numbers):
-        notices.append("Не удалось подтвердить сквозную нумерацию. Проверьте колонтитулы и оглавление.")
-        return {}
+    offsets = {num-i for i,(num,_,_) in numbers.items()}
+    if len(offsets) != 1:
+        raise ValueError("Нумерация исходной книги неоднозначна. Проверьте колонтитулы до редактирования.")
     delta = offsets.pop()
+    start = min(numbers)
     changes = {}
-    for n in range(first, first + added):
-        changes[n] = [(None, n + delta, numbers.get(first, next(iter(numbers.values())))[1:])]
-    if offset:
-        for i in range(last + 1, len(book.pages) + 1):
-            if i in numbers:
-                changes[i + offset] = [(i + delta, i + delta + offset, None)]
+    toc = list(contents(path, book))
+    if not toc:
+        notices.append("В PDF не найдено содержание со ссылками. Проверьте содержание вручную.")
+    for i,target,value,rect in toc:
+        if first <= i <= last:
+            raise ValueError("В выбранном диапазоне само содержание. Измените его в исходном Word и пересоберите книгу.")
+        if first+added <= target <= last:
+            raise ValueError(f"Лист {target} — начало раздела в содержании. Сохраните заголовок или пересоберите структуру в Word.")
+        source = i + (offset if i > last else 0)
+        dest = target + (offset if target > last else 0)
+        number = dest + delta
+        links.append((source,dest,number))
+        if number != value:
+            changes.setdefault(source, []).append((value,number,rect))
+    for i in range(start,len(book.pages)+1):
+        if first <= i <= last:
+            continue
+        dest = i + (offset if i > last else 0)
+        if i not in numbers:
+            notices.append(f"Лист {dest}. Не найден номер в исходном колонтитуле.")
+            continue
+        expected[dest] = dest + delta
+        if dest != i:
+            changes.setdefault(dest, []).append((i+delta,dest+delta,None))
+    if added and first >= start:
+        sample = numbers[min(numbers,key=lambda i:abs(first-i))]
+        source = path.with_name("replacement.pdf")
+        existing = footer_numbers(source, 1)
+        for n in range(first,first+added):
+            expected[n] = n+delta
+            previous = existing.get(n-first+1)
+            if previous and abs(previous[1][1]-sample[1][1]) < 2 and abs(previous[1][0]-sample[1][0]) < 12 and abs(previous[2]-sample[2]) < 1:
+                if previous[0] != n+delta:
+                    changes[n] = [(previous[0],n+delta,None)]
             else:
-                notices.append(f"Страница {i + offset}. Проверьте номер внизу листа, его не удалось прочитать.")
-        notices.append("Проверьте оглавление. Автоматически меняются только отдельные номера в ссылках на перенесённые страницы.")
-        for i, target, rect in internal_links(book, start - 1):
-            if target > last:
-                change = (target + delta, target + delta + offset, rect)
-                if change not in changes.setdefault(i, []):
-                    changes[i].append(change)
+                changes[n] = [(None,n+delta,sample[1:])]
     return changes
 
 
-def draw_number(doc, page, x, y, size, number):
+def draw_number(doc, page, x, y, size, number, font=None):
     raw = pdfium.raw
-    obj = raw.FPDFPageObj_NewTextObj(doc, b"Helvetica", size)
+    obj = raw.FPDFPageObj_CreateTextObj(doc, font, size) if font else raw.FPDFPageObj_NewTextObj(doc, b"Times-Roman", size)
     if not obj:
         raise ValueError("Не удалось создать номер страницы.")
-    if not raw.FPDFText_SetCharcodes(obj, (ctypes.c_uint * len(str(number)))(*map(ord, str(number))), len(str(number))):
+    digits = (ctypes.c_ushort * (len(str(number))+1))(*map(ord,str(number)),0)
+    if not raw.FPDFText_SetText(obj, digits):
         raise ValueError("Не удалось напечатать номер страницы.")
     raw.FPDFPageObj_Transform(obj, 1, 0, 0, 1, x, y)
     raw.FPDFPage_InsertObject(page, obj)
@@ -152,6 +504,7 @@ def apply_numbers(output, changes, notices):
     temp = output.with_suffix(".numbers.pdf")
     try:
         with pdfium.PdfDocument(output) as doc:
+            font = numeral_font(doc)
             for n, edits in changes.items():
                 with closing(doc[n - 1]) as page:
                     dirty = False
@@ -171,14 +524,14 @@ def apply_numbers(output, changes, notices):
                                 scale = (height - 60) / height
                                 for obj in objects:
                                     obj.transform(pdfium.PdfMatrix(scale, 0, 0, scale, width * (1-scale)/2, 60))
-                            draw_number(doc, page, min(x, width - 48), y, size, new)
+                            draw_number(doc, page, max(10, width - 32) if x < width - 95 else min(x, width - 28), y, size, new, font)
                         else:
                             candidates = []
                             with closing(page.get_textpage()) as text:
                                 for obj in page.get_objects(filter=[1], max_depth=1):
                                     a, b, c, d = obj.get_bounds()
                                     if position is None:
-                                        if d > 58:
+                                        if d > 58 or a < page.get_width()-95:
                                             continue
                                     else:
                                         l, bottom, r, top = position
@@ -195,7 +548,7 @@ def apply_numbers(output, changes, notices):
                             size = obj.get_font_size()
                             page.remove_obj(obj)
                             obj.close()
-                            draw_number(doc, page, x, y, size, new)
+                            draw_number(doc, page, x, y, size, new, font)
                         dirty = True
                     if dirty:
                         page.gen_content()
@@ -243,7 +596,7 @@ def restore_missing(pdf, pages):
                     x,y,size = anchors[0]
                     if not (0 < x < page.get_width() and 0 < y < 58 and 0 < size < 30):
                         continue
-                    draw_number(doc, page, x, y, size, before["printed"]+1)
+                    draw_number(doc, page, x, y, size, before["printed"]+1, numeral_font(doc))
                     page.gen_content()
                     repaired.append((item, before["printed"]+1))
             if repaired:

@@ -1031,7 +1031,7 @@ def replace_sheet(writer, target, source):
         annotation.get_object()[NameObject("/P")] = target.indirect_reference
 
 
-def edit_pdf(folder, action, pages, *, label="", notices=None):
+def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto"):
     from contextlib import ExitStack
     from pypdf import PdfReader, PdfWriter
 
@@ -1067,19 +1067,32 @@ def edit_pdf(folder, action, pages, *, label="", notices=None):
         kept = list(range(first - 1 + min(added, removed))) + list(range(last, total))
         writer.append(book, pages=kept)
         if replacement:
+            for sheet in replacement.pages:
+                if sheet.rotation and not sheet.get("/Annots"):
+                    sheet.transfer_rotation_to_content()
             for index in range(min(added, removed)):
                 replace_sheet(writer, writer.pages[first - 1 + index], replacement.pages[index])
             if added > removed:
                 writer.merge(last, replacement, pages=(removed, added), import_outline=False)
         from revision import plan_revision
-        changes = plan_revision(folder / "book.pdf", book, writer, first, last, added, label, notices)
-        writer.compress_identical_objects(remove_duplicates=False, remove_unreferenced=True)
+        expected, links, outline = {}, [], {}
+        changes = plan_revision(folder / "book.pdf", book, writer, first, last, added, label, notices, expected, links, outline, insertion)
+        # Clone reachable pages only, without decoding JBIG2 scans for deduplication.
+        from tempfile import TemporaryFile
+        intermediate = stack.enter_context(TemporaryFile())
+        writer.write(intermediate)
+        writer = PdfWriter(clone_from=PdfReader(intermediate))
         output = folder / "result.pdf"
         with output.open("wb") as stream:
             writer.write(stream)
         if changes:
             from revision import apply_numbers
             apply_numbers(output, changes, notices)
+        if expected or links:
+            from revision import verify_revision
+            verify_revision(output, expected, links)
+        from revision import verify_outline
+        verify_outline(output, **outline)
         if len(PdfReader(output).pages) != count:
             raise ValueError("Число страниц после правки отличается от ожидаемого. Проверьте диапазон и новый PDF.")
         return count, removed, added
@@ -1401,6 +1414,22 @@ def check_pdfs(source_sections):
                          " Откройте эти PDF и сохраните их заново без защиты. Обработка страниц КП ещё не началась.")
 
 
+def duplicate_offers(source_sections):
+    import hashlib
+    duplicates = []
+    hashes = {}
+    for section, (_, offers) in source_sections.items():
+        for offer in offers:
+            with offer.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").digest()
+            title = f"раздел №{section}, «{offer.name}»"
+            if digest in hashes:
+                duplicates.append(f"Одинаковые PDF: {hashes[digest]} и {title}. Оба оставлены в книге.")
+            else:
+                hashes[digest] = title
+    return duplicates
+
+
 def assemble(source, folder, output, *, approve, workbook=None, original=False):
     if source.suffix.lower() != ".docx" or not source.is_file():
         raise ValueError("Укажите существующий основной файл DOCX.")
@@ -1416,6 +1445,12 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
     if workbook:
         check_office(workbook)
     check_pdfs(source_sections)
+    from revision import order_warnings
+    duplicates = duplicate_offers(source_sections)
+    entries = [(str(section),offer.name) for section,(_,files) in source_sections.items() for offer in files]
+    duplicates.extend(order_warnings(dict(enumerate(entries,1))))
+    for message in duplicates:
+        print("KAC:notice " + message, flush=True)
     with TemporaryDirectory(dir=output.parent, prefix=".kac-") as temporary:
         work = Path(temporary)
         result = work / "result"
@@ -1444,7 +1479,7 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
         pdf = docx.with_suffix(".pdf")
         write_document(source, docx, titles, sections, single, summary_pages, summary_title)
         print("Обновление оглавления и экспорт PDF…")
-        warnings = []
+        warnings = duplicates
         pages = check_pagination(sections, export(docx, pdf, work / "pages.json"), warnings)
         if warnings:
             (result / "warnings.json").write_text(json.dumps(warnings, ensure_ascii=False), encoding="utf-8")
@@ -1461,6 +1496,8 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
                     with Image.open(png) as image, closing(exported[item["physical"] - 1]) as page:
                         if (image.width > image.height * 1.10) != (page.get_width() > page.get_height()):
                             raise ValueError(f"Неверная ориентация страницы PDF {item['physical']}.")
+        from revision import index_assembled
+        index_assembled(pdf, rows, pages)
         with (result / "Страницы КП.csv").open("w", newline="", encoding="utf-8-sig") as stream:
             writer = csv.writer(stream, delimiter=";")
             writer.writerow(["Раздел", "Файл КП", "Страница КП", "Страница PDF", "Номер на листе", "Изображение"])
