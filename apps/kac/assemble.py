@@ -1206,6 +1206,41 @@ def tagged_offer_pages(pdf, *, summary=False, names=False):
     return sorted(visit(structure), key=lambda item: (item["physical"], item["section"], item["index"]))
 
 
+def repair_calc_footer(page):
+    """Expand only a clipped Calc footer, preserving the sheet and its print scale."""
+    from pypdf.generic import DecodedStreamObject
+
+    contents = page.get_contents()
+    if contents is None:
+        return
+    data = contents.get_data()
+    # Calc emits the footer as a separate marked artifact before the table.
+    # At small print scales its baseline can fall below the clipping rectangle.
+    num = rb"(\d+(?:\.\d+)?)"
+    rect = re.compile(rb"/Artifact\s+BMC\s+Q\s+q\s+" + rb"\s+".join([num] * 4)
+                      + rb"\s+re\s+W\*?\s+n\b")
+    for match in rect.finditer(data, 0, 65536):
+        _, bottom, width, height = map(float, match.groups())
+        if not (0 < bottom < 45 and width > float(page.mediabox.width) / 2):
+            continue
+        end = data.find(b"EMC", match.end(), match.end() + 65536)
+        if end < 0:
+            continue
+        lines = re.findall(rb"BT\s+[\d.]+\s+" + num + rb"\s+Td\s+/\S+\s+" + num
+                           + rb"\s+Tf", data[match.end():end])
+        if not lines:
+            continue
+        lower = max(0, min(float(y) - float(size) * .35 for y, size in lines))
+        if lower >= bottom:
+            continue
+        # Keep the upper edge fixed. No translation or rasterization of text.
+        stream = DecodedStreamObject()
+        stream.set_data(data[:match.start(2)] + b"%.4f %s %.4f" % (
+            lower, match[3], height + bottom - lower) + data[match.end(4):])
+        page.replace_contents(stream.flate_encode())
+        return
+
+
 def restore_vector_summary(pdf, summary_pdf, *, original=False, report=(), warnings=None):
     """Keep Writer's page references and use Calc's original page contents."""
     from pypdf import PdfReader, PdfWriter
@@ -1237,6 +1272,7 @@ def restore_vector_summary(pdf, summary_pdf, *, original=False, report=(), warni
             page = writer.pages[slot["physical"] - 1]
             if original:
                 replace_sheet(writer, page, sheet)
+                repair_calc_footer(page)
                 page[NameObject("/KacSummary")] = TextStringObject("1")
                 continue
             if any(abs(float(a) - float(b)) > 3 for a, b in zip(page.mediabox, sheet.mediabox)):

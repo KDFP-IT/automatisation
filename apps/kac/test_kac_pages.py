@@ -12,6 +12,25 @@ class PdfChangesTest(unittest.TestCase):
         self.folder = Path(self.enterContext(TemporaryDirectory()))
         self.make_book("book", [100, 200, 300, 400])
 
+    def test_calc_footer_clip_only(self):
+        from assemble import repair_calc_footer
+        from pypdf.generic import DecodedStreamObject
+
+        page = PdfWriter().add_blank_page(1191, 842)
+        block = (b"/Artifact BMC\nQ q 22.695 14.185 1145.103 4.412 re\nW* n\n"
+                 b"q BT\n481.772 13.215 Td /F1 5.61 Tf (Title) Tj ET Q EMC\n")
+        header = block.replace(b"14.185", b"814.185")
+        table = block.replace(b"/Artifact", b"/Table")
+        stream = DecodedStreamObject()
+        stream.set_data(header + block + table)
+        page.replace_contents(stream)
+        repair_calc_footer(page)
+        fixed = page.get_contents().get_data()
+        self.assertEqual(fixed, header + block.replace(b"14.185 1145.103 4.412",
+                                                      b"11.2515 1145.103 7.3455") + table)
+        repair_calc_footer(page)
+        self.assertEqual(page.get_contents().get_data(), fixed)
+
     def make_book(self, name, widths):
         writer = PdfWriter()
         for width in widths:
