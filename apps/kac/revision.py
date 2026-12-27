@@ -68,6 +68,19 @@ def internal_links(book, stop):
                 yield i + 1, n + 1, tuple(map(float, annot["/Rect"]))
 
 
+def in_table_cell(page, bounds):
+    """Reject numbers enclosed by the grid of a spreadsheet near the footer."""
+    x, y, right, top = bounds
+    middle = (y + top) / 2
+    edges = [obj.get_bounds() for obj in page.get_objects(filter=[2], max_depth=1)
+             if obj.get_bounds()[1] < top + 60 and obj.get_bounds()[2] >= x - 150]
+    vertical = [(l+r)/2 for l,b,r,t in edges if r-l <= 3 and b < middle < t]
+    if not any(v < x for v in vertical) or not any(v > right for v in vertical):
+        return False
+    horizontal = [(b+t)/2 for l,b,r,t in edges if t-b <= 3 and l < x and r > right]
+    return any(h < y for h in horizontal) and any(h > top for h in horizontal)
+
+
 def footer_numbers(path, start):
     numbers = {}
     with pdfium.PdfDocument(path) as doc:
@@ -79,7 +92,7 @@ def footer_numbers(path, start):
                         continue
                     obj.textpage = text
                     value = obj.extract().strip()
-                    if value.isdecimal() and len(value) <= 6:
+                    if value.isdecimal() and len(value) <= 6 and not in_table_cell(page, obj.get_bounds()):
                         candidates.append((int(value), obj.get_matrix().get()[4:], obj.get_font_size()))
                 if len(candidates) == 1:
                     numbers[i] = candidates[0]
@@ -133,7 +146,7 @@ def order_warnings(mapping):
             continue
         match = OFFER_NAME.match(Path(name).stem)
         if not match:
-            yield f"Раздел №{section}, стр. {i}. Не удалось определить номер «{name}»."
+            yield f"Раздел №{section}, стр. {i}. В имени файла «{name}» не найден номер КП. Для проверки порядка укажите его в начале имени, например «КП {section}.1 Поставщик.pdf». Нумерацию страниц это не меняет."
             continue
         number = tuple(map(int,match[1].split(".")))
         prior = last.get(section)
@@ -221,6 +234,40 @@ def read_candidate(doc, index):
     return normalized, words
 
 
+def matching_details(left, right):
+    """Corroborate aligned scans using independent document and price fields."""
+    import re
+    def fields(words):
+        dates, ids, amounts = [], [], set()
+        for _, top, _, bottom, word in words:
+            value = word.strip(".,:;()[]№")
+            middle = (top + bottom) / 2
+            if top < .35 and re.fullmatch(r"\d{2}[./-]\d{2}[./-]\d{2,4}", value):
+                dates.append((middle, value))
+            elif top < .35 and re.fullmatch(r"\d{2,}[/\-]\d{2,}", value):
+                ids.append((middle, value))
+            elif re.fullmatch(r"\d+[.,]\d{2}", value):
+                amounts.add(value.replace(".", ","))
+        headers = {(num, date) for y, date in dates for pos, num in ids if abs(pos-y) < .012}
+        return headers, amounts
+
+    headers, amounts = fields(left)
+    other_headers, other_amounts = fields(right)
+    if len(headers) != 1 or len(other_headers) != 1:
+        return None
+    if headers != other_headers:
+        return 'uncertain', 'Номер или дата КП прочитаны по-разному. Сверьте реквизиты.'
+    common = amounts & other_amounts
+    def largest(values):
+        return max(int(v.replace(",", "")) for v in values)
+    if (len(common) >= 6 and len(common) >= .75 * min(len(amounts), len(other_amounts))
+            and largest(amounts) == largest(other_amounts)):
+        number, date = next(iter(headers))
+        return 'same', f"Совпали номер КП {number}, дата {date} и денежные значения в таблице ({len(common)})."
+    if amounts and other_amounts and largest(amounts) != largest(other_amounts):
+        return 'uncertain', 'Распознанные суммы различаются. Сверьте цены и итог КП.'
+
+
 def compare_candidates(old, new):
     """Require local ink differences as well as a difference in the words."""
     import re
@@ -244,6 +291,10 @@ def compare_candidates(old, new):
     if common<6:
         return 'uncertain', 'Недостаточно читаемого текста для уверенного сравнения.'
     if not changed:
+        if overlap >= .55:
+            details = matching_details(left, right)
+            if details:
+                return details
         if overlap>=.65:
             return 'same','Существенных отличий в тексте и изображении не обнаружено.'
         return 'uncertain','Текст прочитан по-разному. Сверьте оригиналы.'
@@ -270,7 +321,7 @@ def compare_candidates(old, new):
     return 'changed',f'В книге «{before}», в новом PDF «{after}».'
 
 
-def duplicate_pages(path, mapping, incoming_path):
+def duplicate_pages(path, mapping, incoming_path, label="", excluded=()):
     if not mapping:
         return
     from functools import lru_cache
@@ -284,6 +335,8 @@ def duplicate_pages(path, mapping, incoming_path):
         # Never retain scan data across requests.
         read = lru_cache(maxsize=6)(read_candidate)
         for i,(section,name) in sorted(mapping.items()):
+            if i in excluded:
+                continue
             with closing(book[i-1]) as page:
                 sample = page_sample(page)
             for j,other in enumerate(incoming,1):
@@ -299,7 +352,9 @@ def duplicate_pages(path, mapping, incoming_path):
         pairs = [(i,j) for i,j,state,_ in hits if state=='same']
         if len(incoming)==len(pages) and pairs==list(zip(pages,range(1,len(pages)+1))) and len(pairs)==len(hits):
             span = str(pages[0]) if len(pages)==1 else f'{pages[0]}–{pages[-1]}'
-            yield f'Вероятный полный дубль. {title}, стр. {span}. Совпали все листы.'
+            reason = hits[0][3] if len(hits) == 1 else 'Совпали все листы.'
+            yield (f'Вероятный полный дубль. {title}, стр. {span} исходной книги и «{label or incoming_path.name}». '
+                   f'{reason} Проверьте, нужно ли оставлять обе копии.')
             continue
         for i,j,state,reason in hits:
             message = {'same':'Похожий лист', 'uncertain':'Проверьте сходство',
@@ -422,6 +477,30 @@ def incoming_offer(mapping, edit):
         return old[0], label if label and whole else old[1]
 
 
+def group_page_content(writer, page):
+    """Keep clip paths, transparency and graphics state together during scaling."""
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, RectangleObject
+    stream = page.get_contents()
+    if stream is None:
+        return
+    form = DecodedStreamObject()
+    form.set_data(stream.get_data())
+    form[NameObject("/Type")] = NameObject("/XObject")
+    form[NameObject("/Subtype")] = NameObject("/Form")
+    form[NameObject("/BBox")] = RectangleObject(page.cropbox)
+    form[NameObject("/Resources")] = page.get("/Resources", DictionaryObject())
+    if "/Group" in page:
+        form[NameObject("/Group")] = page.pop("/Group")
+    resources = DictionaryObject()
+    resources[NameObject("/XObject")] = DictionaryObject({
+        NameObject("/OfferSheet"): writer._add_object(form.flate_encode())
+    })
+    content = DecodedStreamObject()
+    content.set_data(b"q /OfferSheet Do Q\n")
+    page[NameObject("/Resources")] = resources
+    page[NameObject("/Contents")] = writer._add_object(content)
+
+
 def plan_revision(path, book, writer, edits, positions, notices, expected, links, outline):
     mapping = offers(path, book)
     changed = {i for edit in edits for i in range(edit["start"], edit["last"] + 1)}
@@ -460,14 +539,17 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
     for edit in edits:
         if edit["added"]:
             prefix = f"Действие {edit['index']}. " if len(edits) > 1 else ""
-            notices.extend(prefix + msg for msg in duplicate_pages(path, retained, path.with_name(edit["file"])))
+            notices.extend(prefix + msg for msg in duplicate_pages(path, mapping, path.with_name(edit["file"]), edit["label"], changed))
     numbers = footer_numbers(path, 1)
     if len(numbers) < 2:
         notices.append("Не найдена сквозная нумерация. Для автоматического пересчёта используйте PDF из сборки КАЦ.")
         return {}
     offsets = {num-i for i,(num,_,_) in numbers.items()}
     if len(offsets) != 1:
-        raise ValueError("Нумерация исходной книги неоднозначна. Проверьте колонтитулы до редактирования.")
+        from collections import Counter
+        usual = Counter(num-i for i,(num,_,_) in numbers.items()).most_common(1)[0][0]
+        examples = [f"стр. PDF {i} — номер {num}" for i,(num,_,_) in numbers.items() if num-i != usual]
+        raise ValueError("Нумерация исходной книги неоднозначна. Проверьте колонтитулы: " + ", ".join(examples[:5]) + ".")
     delta = offsets.pop()
     start = min(numbers)
     changes = {}
@@ -479,16 +561,25 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
         links.append((source,dest,number))
         if number != value:
             changes.setdefault(source, []).append((value,number,rect))
+    missing = []
     for i in range(start,len(book.pages)+1):
         if i in changed:
             continue
         dest = positions[i]
         if i not in numbers:
-            notices.append(f"Лист {dest}. Не найден номер в исходном колонтитуле.")
+            missing.append(dest)
             continue
         expected[dest] = dest + delta
         if dest != i:
             changes.setdefault(dest, []).append((i+delta,dest+delta,None))
+    if missing:
+        from itertools import groupby
+        spans = []
+        for _, group in groupby(enumerate(missing), key=lambda pair: pair[1]-pair[0]):
+            pages = [n for _, n in group]
+            spans.append(str(pages[0]) if len(pages)==1 else f"{pages[0]}–{pages[-1]}")
+        notices.append("Страницы PDF " + ", ".join(spans) + ". Отдельные номера в колонтитулах не найдены. "
+                       "Листы учтены в общем количестве, их содержимое оставлено без изменений.")
     for edit in edits:
         if not edit["added"] or edit["start"] < start:
             continue
@@ -503,6 +594,9 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
                 if previous[0] != n+delta:
                     changes[n] = [(previous[0],n+delta,None)]
             else:
+                page = writer.pages[n-1]
+                if not page.get("/Annots") and not page.rotation:
+                    group_page_content(writer, page)
                 changes[n] = [(None,n+delta,sample[1:])]
     return changes
 
@@ -557,7 +651,7 @@ def apply_numbers(output, changes, notices):
                                         if not (l-2 <= (a+c)/2 <= r+2 and bottom-2 <= (b+d)/2 <= top+2):
                                             continue
                                     obj.textpage = text
-                                    if obj.extract().strip() == str(old):
+                                    if obj.extract().strip() == str(old) and not (position is None and in_table_cell(page, obj.get_bounds())):
                                         candidates.append(obj)
                             if len(candidates) != 1:
                                 notices.append(f"Страница {n}. Проверьте замену номера {old} на {new}.")

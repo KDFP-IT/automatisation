@@ -147,6 +147,66 @@ class PdfChangesTest(unittest.TestCase):
         self.assertIn("24518,88",detail)
         self.assertNotIn("7085,59",detail)
 
+    def test_scan_header_not_product_code(self):
+        from revision import matching_details
+        fields = [(0,.15,.2,.17,"995/303"), (.7,.154,.9,.169,"07.08.2026"),
+                  (.3,.308,.4,.32,"27/4200")]
+        fields += [(0,.5,.5,.6,f"{i},00") for i in range(10,18)]
+        verdict, reason = matching_details(fields,fields.copy())
+        self.assertEqual(verdict, "same")
+        self.assertIn("995/303", reason)
+        self.assertNotIn("27/4200", reason)
+        for index, value in [(0,"995/304"),(1,"08.08.2026"),(-1,"18,00")]:
+            other = fields.copy()
+            other[index] = (*fields[index][:4],value)
+            self.assertEqual(matching_details(fields,other)[0], "uncertain")
+
+    def test_clipped_layer_moves_with_sheet(self):
+        import pypdfium2 as pdfium
+        from revision import group_page_content, apply_numbers
+        from pypdf.generic import DecodedStreamObject, NameObject
+        writer = PdfWriter()
+        page = writer.add_blank_page(500,500)
+        stream = DecodedStreamObject()
+        stream.set_data(b"q 50 10 100 20 re W n 0 0 500 500 re f Q\n")
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        group_page_content(writer,page)
+        path = self.folder/"clip.pdf"
+        writer.write(path)
+        apply_numbers(path,{1:[(None,1,((470,25),11))]},[])
+        with pdfium.PdfDocument(path) as doc:
+            sheet = doc[0]
+            bitmap = sheet.render(scale=1,grayscale=True)
+            image = bitmap.to_pil()
+            self.assertLess(image.getpixel((100,423)),50)
+            self.assertGreater(image.getpixel((100,480)),200)
+            self.assertGreater(image.getpixel((300,423)),200)
+
+    def test_missing_offer_number(self):
+        from revision import order_warnings
+        message, = order_warnings({42:("2","source1.pdf")})
+        self.assertIn("В имени файла",message)
+        self.assertIn("КП 2.1",message)
+
+    def test_table_digit_is_not_footer(self):
+        from revision import footer_numbers
+        from pypdf.generic import DecodedStreamObject, NameObject, DictionaryObject
+        writer = PdfWriter()
+        for grid in (True, False):
+            page = writer.add_blank_page(595,842)
+            font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                                     NameObject("/Subtype"): NameObject("/Type1"),
+                                     NameObject("/BaseFont"): NameObject("/Helvetica")})
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F"):font})})
+            stream = DecodedStreamObject()
+            lines = b"503 23 m 503 720 l S 525 23 m 525 720 l S 10 23 m 525 23 l S 10 57 m 525 57 l S "
+            stream.set_data((lines if grid else b"") + b"BT /F 5 Tf 512 51 Td (2) Tj ET")
+            page[NameObject("/Contents")] = writer._add_object(stream)
+        path = self.folder/"table.pdf"
+        writer.write(path)
+        self.assertEqual(list(footer_numbers(path,1)), [2])
+
     def test_bad_replacement(self):
         (self.folder / "replacement.pdf").write_bytes(b"not pdf")
         with self.assertRaisesRegex(ValueError, "Файл замены"):
