@@ -1206,12 +1206,24 @@ def tagged_offer_pages(pdf, *, summary=False, names=False):
     return sorted(visit(structure), key=lambda item: (item["physical"], item["section"], item["index"]))
 
 
-def restore_vector_summary(pdf, summary_pdf, *, original=False):
+def restore_vector_summary(pdf, summary_pdf, *, original=False, report=(), warnings=None):
     """Keep Writer's page references and use Calc's original page contents."""
     from pypdf import PdfReader, PdfWriter
     from pypdf.generic import NameObject
 
+    from revision import apply_numbers, footer_numbers, plan_summary_numbers, verify_revision
+    from pypdf.generic import TextStringObject
+    warnings = warnings if warnings is not None else []
     slots = tagged_offer_pages(pdf, summary=True)
+    changes, expected = {}, {}
+    if original:
+        offsets = {row["printed"] - row["physical"] for row in report if row.get("printed") is not None}
+        if len(offsets) != 1:
+            warnings.append("Не удалось определить сквозную нумерацию КАЦ. Проверьте номера листов сводной таблицы.")
+        else:
+            targets = {slot["index"]: slot["physical"] for slot in slots}
+            plan_summary_numbers(summary_pdf, targets, footer_numbers(summary_pdf, 1),
+                                 offsets.pop(), changes, expected, warnings)
     with summary_pdf.open("rb") as source, pdf.open("rb") as original_stream:
         summary = PdfReader(source)
         physical = [slot["physical"] for slot in slots]
@@ -1225,6 +1237,7 @@ def restore_vector_summary(pdf, summary_pdf, *, original=False):
             page = writer.pages[slot["physical"] - 1]
             if original:
                 replace_sheet(writer, page, sheet)
+                page[NameObject("/KacSummary")] = TextStringObject("1")
                 continue
             if any(abs(float(a) - float(b)) > 3 for a, b in zip(page.mediabox, sheet.mediabox)):
                 raise ValueError("Размер страницы сводной таблицы в итоговом PDF отличается от A3.")
@@ -1237,6 +1250,10 @@ def restore_vector_summary(pdf, summary_pdf, *, original=False):
         with pdf.with_suffix(".vector.pdf").open("wb") as output:
             writer.write(output)
     pdf.with_suffix(".vector.pdf").replace(pdf)
+    if changes:
+        apply_numbers(pdf, changes, warnings)
+    if expected:
+        verify_revision(pdf, expected, [])
 
 
 def check_pagination(sections, report, warnings):
@@ -1467,12 +1484,12 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
     if workbook:
         check_office(workbook)
     check_pdfs(source_sections)
-    from revision import order_warnings
+    from revision import order_warnings, Remark, split_notices
     duplicates = duplicate_offers(source_sections)
     entries = [(str(section),offer.name) for section,(_,files) in source_sections.items() for offer in files]
     duplicates.extend(order_warnings(dict(enumerate(entries,1))))
     for message in duplicates:
-        print("KAC:notice " + message, flush=True)
+        print(("KAC:remark " if isinstance(message, Remark) else "KAC:notice ") + message, flush=True)
     with TemporaryDirectory(dir=output.parent, prefix=".kac-") as temporary:
         work = Path(temporary)
         result = work / "result"
@@ -1501,15 +1518,17 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
         pdf = docx.with_suffix(".pdf")
         write_document(source, docx, titles, sections, single, summary_pages, summary_title)
         print("Обновление оглавления и экспорт PDF…")
-        warnings = duplicates
+        warnings = preliminary + duplicates
         pages = check_pagination(sections, export(docx, pdf, work / "pages.json"), warnings)
+        if summary_pages:
+            restore_vector_summary(pdf, work / "summary.pdf", original=original, report=pages, warnings=warnings)
         if warnings:
-            (result / "warnings.json").write_text(json.dumps(warnings, ensure_ascii=False), encoding="utf-8")
+            for category, messages in split_notices(warnings).items():
+                if messages:
+                    (result / f"{category}.json").write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
             for warning in warnings:
                 print(warning)
         rows = [row for section_rows in sections.values() for row in section_rows]
-        if summary_pages:
-            restore_vector_summary(pdf, work / "summary.pdf", original=original)
         with pdfium.PdfDocument(pdf) as exported:
             if len(exported) < pages[-1]["physical"]:
                 raise ValueError("В PDF отсутствуют страницы из отчёта экспорта.")

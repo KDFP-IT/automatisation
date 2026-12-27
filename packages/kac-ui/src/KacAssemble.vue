@@ -316,13 +316,23 @@ function openPdf(id = result.value.id) {
   window.open(`/kac/api/jobs/${id}/pdf?inline=1`, '_blank', 'noopener')
 }
 
+const hasWarnings = computed(() => Boolean(result.value?.warnings?.length))
+const noticeGroups = [
+  { key: 'warnings', title: 'Предупреждения', color: 'warning', icon: 'i-lucide-triangle-alert', hint: 'Проверьте перед выдачей документа.' },
+  { key: 'remarks', title: 'Замечания', color: 'info', icon: 'i-lucide-info', hint: 'Сверьте с запланированными изменениями.' }
+]
+const visibleGroups = computed(() => {
+  const data = phase.value === 'done' ? result.value : { warnings: earlyWarnings.value, remarks: job.value?.remarks }
+  return noticeGroups.map(group => ({ ...group, items: data?.[group.key] || [] })).filter(group => group.items.length)
+})
+
 function notifyDone() {
   const { id, has_xlsx } = result.value
   toast.add({
-    title: editing.value ? 'Страницы обновлены' : 'КАЦ собран',
+    title: hasWarnings.value ? 'Проверьте предупреждения перед выдачей' : editing.value ? 'Страницы обновлены' : 'КАЦ собран',
     description: summary.value,
-    color: 'success',
-    icon: 'i-lucide-circle-check',
+    color: hasWarnings.value ? 'warning' : 'success',
+    icon: hasWarnings.value ? 'i-lucide-triangle-alert' : 'i-lucide-circle-check',
     duration: 15000,
     actions: [
       { label: 'Скачать PDF', icon: 'i-lucide-download', onClick: () => download('pdf', id) },
@@ -568,7 +578,7 @@ onMounted(async () => {
               </div>
               <UCheckbox v-if="xlsxFile" v-model="original" class="mt-4"
                 label="Сохранить оформление Excel"
-                :description="original ? 'Печать по настройкам книги, с её полями и колонтитулами. Проверьте область печати. Отдельная копия XLSX не создаётся.' : 'Автооформление для альбомного A3. Подготовленный XLSX можно будет скачать.'" />
+                :description="original ? 'Сохраняются поля и настройки печати Excel. Номера страниц ставятся по порядку КАЦ. Оставьте место справа внизу. Отдельная копия XLSX не создаётся.' : 'Автооформление для альбомного A3. Подготовленный XLSX можно будет скачать.'" />
             </section>
 
             <section class="border-t border-default pt-7 lg:col-span-2">
@@ -737,27 +747,35 @@ onMounted(async () => {
           <span class="absolute inset-0 flex items-center justify-center text-2xl font-semibold text-highlighted">{{ progress }}%</span>
         </div>
         <p class="mt-5 font-medium text-highlighted" role="status">{{ stageLabel }}</p>
-        <UAlert v-for="notice in earlyWarnings" :key="notice" class="mx-auto mt-4 max-w-2xl text-left" role="status"
-          title="Обратите внимание перед выдачей КАЦ" :description="notice" color="warning" variant="subtle" />
+        <UAlert v-for="group in visibleGroups" :key="group.key" class="mx-auto mt-4 max-w-2xl text-left" role="status"
+          :color="group.color" variant="subtle" :icon="group.icon" :title="group.title + ' · ' + group.items.length">
+          <template #description>
+            <p class="mb-2">{{ group.hint }}</p>
+            <ul class="max-h-44 list-disc space-y-2 overflow-auto pl-5">
+              <li v-for="(message, index) in group.items" :key="index">{{ message }}</li>
+            </ul>
+          </template>
+        </UAlert>
         <p class="mt-1 text-sm text-muted">Идёт обработка на сервере. Оставьте вкладку открытой.</p>
       </section>
 
       <section v-else class="mt-6 rounded-xl border border-default bg-default p-6">
         <div class="flex items-center gap-3">
-          <span class="flex size-10 shrink-0 items-center justify-center rounded-full bg-success/10 text-success">
-            <UIcon name="i-lucide-circle-check" class="size-5" />
+          <span class="flex size-10 shrink-0 items-center justify-center rounded-full" :class="hasWarnings ? 'bg-warning/10 text-warning' : 'bg-success/10 text-success'">
+            <UIcon :name="hasWarnings ? 'i-lucide-triangle-alert' : 'i-lucide-circle-check'" class="size-5" />
           </span>
           <div class="min-w-0">
-            <h2 class="text-lg font-semibold text-highlighted">Готово</h2>
+            <h2 class="text-lg font-semibold text-highlighted">{{ hasWarnings ? 'PDF готов, есть предупреждения' : 'Готово' }}</h2>
             <p class="text-sm text-muted">{{ summary }}</p>
           </div>
         </div>
 
-        <UAlert v-if="result.warnings?.length" class="mt-4" color="warning" variant="subtle" icon="i-lucide-triangle-alert"
-          :title="'Замечания по сборке · ' + result.warnings.length">
+        <UAlert v-for="group in visibleGroups" :key="group.key" class="mt-4 text-left" role="status"
+          :color="group.color" variant="subtle" :icon="group.icon" :title="group.title + ' · ' + group.items.length">
           <template #description>
-            <ul class="max-h-44 space-y-2 overflow-auto">
-              <li v-for="warning in result.warnings" :key="warning">{{ warning }}</li>
+            <p class="mb-2">{{ group.hint }}</p>
+            <ul class="max-h-44 list-disc space-y-2 overflow-auto pl-5">
+              <li v-for="(message, index) in group.items" :key="index">{{ message }}</li>
             </ul>
           </template>
         </UAlert>
@@ -804,7 +822,7 @@ onMounted(async () => {
             <div class="flex items-center gap-4 rounded-xl border border-default p-4">
               <span class="flex size-8 shrink-0 items-center justify-center rounded-full ring-1 ring-default">2</span>
               <span class="flex size-12 shrink-0 items-center justify-center rounded-xl border border-default"><UIcon name="i-lucide-file-spreadsheet" class="size-6" /></span>
-              <div><h3 class="font-semibold text-highlighted">Добавьте сводную таблицу, если она нужна</h3><p class="text-sm text-muted">Выберите XLSX отдельно. Программа вставит таблицу перед прайс-листами. По умолчанию она настроит печать на альбомном A3. Для готовой книги включите «Сохранить оформление Excel». Проверьте её область печати и колонтитулы в предварительном просмотре.</p></div>
+              <div><h3 class="font-semibold text-highlighted">Добавьте сводную таблицу, если она нужна</h3><p class="text-sm text-muted">Выберите XLSX отдельно. Программа вставит таблицу перед прайс-листами. По умолчанию она настроит печать на альбомном A3. Для готовой книги включите «Сохранить оформление Excel». Проверьте область печати. Сквозная нумерация КАЦ действует в обоих режимах.</p></div>
             </div>
             <div class="flex items-center gap-4 rounded-xl border border-default p-4">
               <span class="flex size-8 shrink-0 items-center justify-center rounded-full ring-1 ring-default">3</span>

@@ -137,6 +137,17 @@ def verify_revision(path, expected, links):
                 raise ValueError(f"Содержание на странице {i}. Не подтверждён переход на страницу PDF {target} с номером {value}.")
 
 
+class Remark(str):
+    """Informational message. Other messages require review before release."""
+
+
+def split_notices(messages):
+    groups = {"warnings": [], "remarks": []}
+    for message in messages:
+        groups["remarks" if isinstance(message, Remark) else "warnings"].append(str(message))
+    return groups
+
+
 def order_warnings(mapping):
     from kac_names import OFFER_NAME
     last = {}
@@ -146,7 +157,7 @@ def order_warnings(mapping):
             continue
         match = OFFER_NAME.match(Path(name).stem)
         if not match:
-            yield f"Раздел №{section}, стр. {i}. В имени файла «{name}» не найден номер КП. Для проверки порядка укажите его в начале имени, например «КП {section}.1 Поставщик.pdf». Нумерацию страниц это не меняет."
+            yield Remark(f"Раздел №{section}, стр. {i}. В имени файла «{name}» не найден номер КП. Для проверки порядка укажите его в начале имени, например «КП {section}.1 Поставщик.pdf». Нумерацию страниц это не меняет.")
             continue
         number = tuple(map(int,match[1].split(".")))
         prior = last.get(section)
@@ -157,7 +168,7 @@ def order_warnings(mapping):
             if number < prev:
                 yield f"Раздел №{section}, стр. {i}. Нарушен порядок КП. После {old} идёт {match[1]}."
             elif number[:-1] == prev[:-1] and number[-1] > prev[-1]+1:
-                yield f"Раздел №{section}, стр. {i}. Возможен пропуск между КП {old} и {match[1]}."
+                yield Remark(f"Раздел №{section}, стр. {i}. Возможен пропуск между КП {old} и {match[1]}.")
         seen[section,number] = i
         last[section] = number, match[1]
 
@@ -359,7 +370,8 @@ def duplicate_pages(path, mapping, incoming_path, label="", excluded=()):
         for i,j,state,reason in hits:
             message = {'same':'Похожий лист', 'uncertain':'Проверьте сходство',
                        'changed':'Похожее КП с отличиями'}[state]
-            yield f'{message}. {title}, стр. {i} исходной книги и лист {j} нового PDF. {reason}'
+            detail = f'{message}. {title}, стр. {i} исходной книги и лист {j} нового PDF. {reason}'
+            yield Remark(detail) if state == 'changed' else detail
 
 def verify_outline(path, expected=None, targets=None):
     book=PdfReader(path)
@@ -501,6 +513,44 @@ def group_page_content(writer, page):
     page[NameObject("/Contents")] = writer._add_object(content)
 
 
+def summary_pages(path, book):
+    result = {i for i, page in enumerate(book.pages, 1) if page.get("/KacSummary")}
+    if "/StructTreeRoot" in book.root_object:
+        from assemble import tagged_offer_pages
+        result.update(row["physical"] for row in tagged_offer_pages(path, summary=True))
+    return result
+
+
+def plan_summary_numbers(path, targets, numbers, delta, changes, expected, notices):
+    """Use only the free right margin, leaving the Excel print layout intact."""
+    if not targets:
+        return
+    with pdfium.PdfDocument(path) as doc:
+        for index, dest in targets.items():
+            value = dest + delta
+            existing = numbers.get(index)
+            if existing:
+                if existing[0] != value:
+                    changes[dest] = [(existing[0], value, None)]
+            else:
+                with closing(doc[index-1]) as page:
+                    w, h = page.get_size()
+                    free = False
+                    if not page.get_rotation() and w > 110 and h > 90:
+                        for right, y in ((27, 24), (12, 12)):
+                            x = w - right - 4.5 * len(str(value))
+                            with closing(page.render(scale=2, crop=(x-3, y-4, right-3, h-y-11))) as area:
+                                if area.to_pil().convert("L").getextrema()[0] >= 245:
+                                    free = True
+                                    break
+                    if not free:
+                        notices.append(f"Страница PDF {dest}. Не удалось безопасно поставить номер {value} "
+                                       "на сводной таблице. Проверьте нижнее правое поле Excel.")
+                        continue
+                    changes[dest] = [(None, value, ("summary", x, y))]
+            expected[dest] = value
+
+
 def plan_revision(path, book, writer, edits, positions, notices, expected, links, outline):
     mapping = offers(path, book)
     changed = {i for edit in edits for i in range(edit["start"], edit["last"] + 1)}
@@ -539,12 +589,17 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
     for edit in edits:
         if edit["added"]:
             prefix = f"Действие {edit['index']}. " if len(edits) > 1 else ""
-            notices.extend(prefix + msg for msg in duplicate_pages(path, mapping, path.with_name(edit["file"]), edit["label"], changed))
+            for msg in duplicate_pages(path, mapping, path.with_name(edit["file"]), edit["label"], changed):
+                notices.append(Remark(prefix + msg) if isinstance(msg, Remark) else prefix + msg)
     numbers = footer_numbers(path, 1)
     if len(numbers) < 2:
         notices.append("Не найдена сквозная нумерация. Для автоматического пересчёта используйте PDF из сборки КАЦ.")
         return {}
-    offsets = {num-i for i,(num,_,_) in numbers.items()}
+    summary = summary_pages(path, book)
+    offsets = {num-i for i,(num,_,_) in numbers.items() if i not in summary}
+    if not offsets:
+        notices.append("Для сквозной нумерации нужны номера страниц за пределами сводной таблицы.")
+        return {}
     if len(offsets) != 1:
         from collections import Counter
         usual = Counter(num-i for i,(num,_,_) in numbers.items()).most_common(1)[0][0]
@@ -561,9 +616,13 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
         links.append((source,dest,number))
         if number != value:
             changes.setdefault(source, []).append((value,number,rect))
+    targets = {i: positions[i] for i in sorted(summary) if i not in changed}
+    for dest in targets.values():
+        writer.pages[dest-1][NameObject("/KacSummary")] = TextStringObject("1")
+    plan_summary_numbers(path, targets, numbers, delta, changes, expected, notices)
     missing = []
     for i in range(start,len(book.pages)+1):
-        if i in changed:
+        if i in changed or i in summary:
             continue
         dest = positions[i]
         if i not in numbers:
@@ -623,6 +682,11 @@ def apply_numbers(output, changes, notices):
                     dirty = False
                     for old, new, position in edits:
                         if old is None:
+                            if position[0] == "summary":
+                                _, x, y = position
+                                draw_number(doc, page, x, y, 8, new, font)
+                                dirty = True
+                                continue
                             (x, y), size = position
                             width, height = page.get_size()
                             if page.get_rotation() or not (0 < y < 58 and 0 < size < 30 and height > 180):

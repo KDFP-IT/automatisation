@@ -141,9 +141,10 @@ def create_kac_app():
                     if line in {"KAC:preflight", "KAC:spreadsheet", "KAC:rendering"}:
                         with lock:
                             jobs[key].update(stage=line.split(":")[1])
-                    elif line.startswith("KAC:notice "):
+                    elif line.startswith(("KAC:notice ", "KAC:remark ")):
                         with lock:
-                            jobs[key].setdefault("warnings", []).append(line.removeprefix("KAC:notice "))
+                            category = "remarks" if line.startswith("KAC:remark ") else "warnings"
+                            jobs[key].setdefault(category, []).append(line.split(" ", 1)[1])
                     elif re.match(r"^Раздел\s+\d+\s+—", line):
                         with lock:
                             job = jobs[key]
@@ -171,8 +172,11 @@ def create_kac_app():
                 prepared.replace(folder / "prepared.xlsx")
             with (result / "Страницы КП.csv").open(encoding="utf-8-sig", newline="") as stream:
                 rows = list(csv.reader(stream, delimiter=";"))[1:]
-            notices = result / "warnings.json"
-            status = {"warnings": json.loads(notices.read_text(encoding="utf-8")) if notices.exists() else [],
+            messages = {}
+            for category in ("warnings", "remarks"):
+                notices = result / f"{category}.json"
+                messages[category] = json.loads(notices.read_text(encoding="utf-8")) if notices.exists() else []
+            status = {**messages,
                       "status": "done", "stage": "done", "progress": 1.0,
                       "pages": len(rows), "sections": len(sections),
                       "has_xlsx": (folder / "prepared.xlsx").is_file()}
@@ -212,10 +216,11 @@ def create_kac_app():
                 (folder / "book.pdf").replace(folder / "result.pdf")
             else:
                 from assemble import edit_pdf
+                from revision import split_notices
                 warnings = []
                 count, removed, added = edit_pdf(folder, action, pages, label=label, notices=warnings, insertion=insertion, edits=edits)
                 status = dict(status="done", stage="done", progress=1, pages=count,
-                              warnings=warnings, removed=removed, added=added, has_xlsx=False)
+                              removed=removed, added=added, has_xlsx=False, **split_notices(warnings))
         except ValueError as error:
             status = dict(status="error", error=str(error))
         except Exception:

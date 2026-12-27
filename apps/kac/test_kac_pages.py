@@ -207,6 +207,56 @@ class PdfChangesTest(unittest.TestCase):
         writer.write(path)
         self.assertEqual(list(footer_numbers(path,1)), [2])
 
+    def test_original_excel_numbering_and_repair(self):
+        from unittest.mock import patch
+        from assemble import restore_vector_summary
+        from revision import footer_numbers, apply_numbers
+        path = self.folder/"book.pdf"
+        self.make_book("book", [595]*5)
+        self.make_book("summary", [1191,1191])
+        apply_numbers(path,{n:[(None,n-1,((550,25),11))] for n in (2,5)},[])
+        slots = [dict(index=1,physical=3),dict(index=2,physical=4)]
+        with patch("assemble.tagged_offer_pages",return_value=slots):
+            restore_vector_summary(path,self.folder/"summary.pdf",original=True,
+                                   report=[dict(physical=5,printed=4)])
+        self.assertEqual([x[0] for x in footer_numbers(path,1).values()],[1,2,3,4])
+        writer = PdfWriter(clone_from=path)
+        writer.pages[2].replace_contents(None)
+        writer.write(self.folder/"legacy.pdf")
+        (self.folder/"legacy.pdf").replace(path)
+        self.make_book("replacement",[595])
+        edit_pdf(self.folder,"insert","2")
+        result = self.folder/"result.pdf"
+        self.assertEqual([x[0] for x in footer_numbers(result,1).values()],[1,2,3,4,5])
+        self.assertEqual(PdfReader(result).pages[3].mediabox.width,1191)
+
+    def test_summary_without_space_warns(self):
+        from revision import plan_summary_numbers
+        from pypdf.generic import DecodedStreamObject, NameObject
+        writer = PdfWriter()
+        page = writer.add_blank_page(595,842)
+        stream = DecodedStreamObject()
+        stream.set_data(b"0 0 595 50 re f")
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        path = self.folder/"full.pdf"
+        writer.write(path)
+        changes, expected, warnings = {}, {}, []
+        plan_summary_numbers(path,{1:9},{},-1,changes,expected,warnings)
+        self.assertFalse(changes)
+        self.assertFalse(expected)
+        self.assertIn("номер 8",warnings[0])
+
+    def test_separate_messages_by_severity(self):
+        from revision import order_warnings, split_notices
+        groups = split_notices(order_warnings({
+            1: ("2", "КП 2.1 А.pdf"), 2: ("2", "КП 2.3 Б.pdf"),
+            3: ("2", "source.pdf"), 4: ("2", "КП 2.1 В.pdf")}))
+        self.assertEqual(len(groups["remarks"]), 2)
+        self.assertIn("Возможен пропуск", groups["remarks"][0])
+        self.assertIn("В имени файла", groups["remarks"][1])
+        self.assertEqual(len(groups["warnings"]), 1)
+        self.assertIn("повторяется", groups["warnings"][0])
+
     def test_bad_replacement(self):
         (self.folder / "replacement.pdf").write_bytes(b"not pdf")
         with self.assertRaisesRegex(ValueError, "Файл замены"):
