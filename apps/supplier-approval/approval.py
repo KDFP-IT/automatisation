@@ -356,13 +356,14 @@ def analyze(data, overrides=None, zone_override='', manifest=None, reference=Non
     warnings = []
     warehouses = {}
     overrides = overrides or {}
-    section=''
+    heading=section=''
     for row in range(header[0].row+1, sheet.max_row+1):
         get = lambda key: clean(sheet.cell(row,columns[key]).value)
         number = get('number')
         match = re.fullmatch(r'(\d+)\.(\d+)', number.replace(',','.'))
         if not match or not get('supplier'):
             if number.lower().startswith('раздел'):
+                heading=number
                 section=re.sub(r'^Раздел\s*\d+[.\s-]*','',number,flags=re.I).split('_')[0].strip()
             continue
         warehouse = get('warehouse')
@@ -416,7 +417,7 @@ def analyze(data, overrides=None, zone_override='', manifest=None, reference=Non
         if name not in entry['suppliers']:
             entry['suppliers'].append(name)
         identity = (inn or norm(name),kpp,key)
-        records[match.group(1)].append({'resource':get('resource'),'section':section,'supplier':name,'inn':inn,'kpp':kpp,'warehouse':warehouse,'warehouse_region':supplier_region,'warehouse_zone':supplier_zone,'legal_address':legal_address,'status':status,'identity':identity,'selected':bool(sheet.cell(row,columns['resource']).font.bold),'row':row})
+        records[match.group(1)].append({'resource':get('resource'),'section':section,'heading':heading,'supplier':name,'inn':inn,'kpp':kpp,'warehouse':warehouse,'warehouse_region':supplier_region,'warehouse_zone':supplier_zone,'legal_address':legal_address,'status':status,'identity':identity,'selected':bool(sheet.cell(row,columns['resource']).font.bold),'row':row})
     if not records:
         raise ValueError("Графы найдены, но не обнаружены предложения поставщиков. Проверьте номера позиций (например, 1.1) и заполнение наименований поставщиков.")
     if not region:
@@ -802,60 +803,28 @@ def word(result, letter=None):
     return output.getvalue()
 
 
-def approved_pdf(data, suppliers, role, name, manifest=None):
-    reader=PdfReader(BytesIO(data))
-    writer=PdfWriter()
-    existing=added=skipped=local=0
-    texts=[page.extract_text() or '' for page in reader.pages]
-    def matches(text):
-        return {s['identity'] for s in suppliers if s['inn'] and re.search(r'(?<!\d)'+re.escape(s['inn'])+r'(?!\d)',text)}
-    all_ids=set().union(*(matches(t) for t in texts))
-    digest=hashlib.sha256(data).hexdigest()
-    linked=[s for sha,s in manifest_suppliers(manifest) if sha==digest]
-    linked_ids={o['identity'] for o in suppliers for s in linked
-                if s.get('inn')==o['inn'] and (not o['kpp'] or s.get('kpp')==o['kpp'])
-                and s.get('warehouse_address') and (norm(o['warehouse']) in norm(s['warehouse_address']) or norm(s['warehouse_address']) in norm(o['warehouse']))}
-    if linked:
-        all_ids=linked_ids
+from marks import process as approved_pdf
 
-    foreign={s['identity'] for s in suppliers if s['status']=='foreign'}
-    local_ids={s['identity'] for s in suppliers if s['status']=='local'}
-    font_file=next((p for p in [Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'),Path('C:/Windows/Fonts/arial.ttf')] if p.exists()),None)
-    if font_file: pdfmetrics.registerFont(TTFont('Approval',str(font_file)))
-    rendered=pdfium.PdfDocument(data)
-    for i,(page,text) in enumerate(zip(reader.pages,texts)):
-        if 'согласовано' in norm(text) or 'согласованно' in norm(text):
-            existing+=1
-        else:
-            ids=linked_ids if linked else (matches(text) or all_ids)
-            # A PDF with ambiguous supplier or an occupied footer is left for review.
-            if len(ids)==1 and ids <= local_ids:
-                local+=1
-            elif len(ids)==1 and ids <= foreign and font_file and page.rotation==0 and page.mediabox.left==0 and page.mediabox.bottom==0:
-                width,height=float(page.mediabox.width),float(page.mediabox.height)
-                image=rendered[i].render(scale=1).to_pil().convert('L')
-                band=image.crop((20,max(0,image.height-85),image.width-20,image.height-15))
-                occupied=sum(band.histogram()[:225]) > 10
-                if not occupied:
-                    buffer=BytesIO()
-                    c=canvas.Canvas(buffer,pagesize=(width,height))
-                    c.setFont('Approval',10)
-                    c.drawString(35,65,'Согласовано:')
-                    c.drawString(35,49,role[:100])
-                    c.drawString(35,30,'________________________ '+name[:60])
-                    c.save()
-                    page.merge_page(PdfReader(buffer).pages[0])
-                    added+=1
-                else: skipped+=1
-            else: skipped+=1
-        writer.add_page(page)
-    output=BytesIO()
-    writer.write(output)
-    rendered.close()
-    return output.getvalue(),{'pages':len(texts),'existing':existing,'added':added,'review':skipped,'local':local}
+def archive_name(filename, used):
+    parts=[re.sub(r'[<>:"|?*\x00-\x1f]', '_',part).strip(' .') for part in filename.replace(chr(92),'/').split('/')]
+    path='/'.join(part for part in parts if part)
+    if not path.lower().endswith('.pdf'):path='Документ.pdf'
+    candidate=path
+    i=1
+    while candidate.casefold() in used:
+        i+=1
+        candidate=f'{path[:-4]} ({i}).pdf'
+    used.add(candidate.casefold())
+    return candidate
 
+def plan(pdfs,rows,role,name,manifest,choices):
+    for i,(filename,data) in enumerate(pdfs):
+        try:
+            yield dict(name=filename,**approved_pdf(data,rows,role,name,manifest,filename,choices.get(str(i)),True)[1])
+        except Exception as error:
+            yield dict(name=filename,error=str(error))
 
-def generate(data, pdfs, overrides, zone, role, name, manifest=None, reference=None, mode="combined", letter=None, region_override=""):
+def generate(data, pdfs, overrides, zone, role, name, manifest=None, reference=None, mode="combined", letter=None, region_override="", choices=None):
     result=analyze(data,overrides,zone,manifest,reference,pdfs,enrich_addresses=mode!="marks",region_override=region_override)
     if not result['region']:
         raise ValueError('В КАЦ не указан регион строительства. Выберите регион и повторите проверку.')
@@ -863,17 +832,19 @@ def generate(data, pdfs, overrides, zone, role, name, manifest=None, reference=N
         raise ValueError('В КАЦ не указана ценовая зона региона с несколькими зонами. Уточните её и повторите проверку.')
     doc=word(result,letter) if mode!="marks" else None
     archive=BytesIO()
+    used=set()
     report=[]
     with ZipFile(archive,'w',ZIP_DEFLATED) as z:
         if doc is not None:
             z.writestr('Согласование поставщиков.docx',doc)
         for index,(filename,pdf) in enumerate(pdfs,1):
             try:
-                output,stats=approved_pdf(pdf,result['suppliers'],role,name,manifest)
-                z.writestr(f'{index:03d} - {Path(filename).name}',output)
+                output,stats=approved_pdf(pdf,result['suppliers'],role,name,manifest,filename,(choices or {}).get(str(index-1)))
+                z.writestr(archive_name(filename,used),output)
                 report.append({'name':filename,**stats})
             except Exception as error:
-                report.append({'name':filename,'error':str(error)})
+                z.writestr(archive_name(filename,used),pdf)
+                report.append({'name':filename,'error':'Сохранён исходный PDF. '+str(error)})
         import json
         z.writestr('Отчет.json',json.dumps({'pdf':report,'warnings':result['warnings']},ensure_ascii=False,indent=2))
     return result,doc,archive.getvalue(),report

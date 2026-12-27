@@ -1,0 +1,226 @@
+import cv2
+import numpy as np
+from pathlib import Path
+import pypdfium2 as pdfium
+cv2.setNumThreads(1)
+LABEL=cv2.imread(str(Path(__file__).with_name('approval-label.png')),0)
+SERIF=cv2.imread(str(Path(__file__).with_name('approval-serif.png')),0)
+def score(gray):
+    ratio=850/gray.shape[1]
+    small=cv2.resize(gray,None,fx=ratio,fy=ratio,interpolation=cv2.INTER_AREA)
+    best=0
+    for source, scale in [(LABEL,x) for x in (1,.96,1.04,.92,1.08,.88,.84,.8,.76,.72,.68,1.12)]+[(SERIF,x) for x in (1.07,1.03,1.11,.99)]:
+        t=cv2.resize(source,(round(173*scale),round(53*scale)),interpolation=cv2.INTER_AREA)
+        if small.shape[0]<len(t):continue
+        val=cv2.minMaxLoc(cv2.matchTemplate(small,t,cv2.TM_CCOEFF_NORMED))[1]
+        best=max(best,val)
+        if best>.63:break
+    return best
+
+import hashlib
+import re
+from io import BytesIO
+from reportlab.pdfgen import canvas
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from pypdf import PdfReader, PdfWriter, Transformation
+
+for font in ('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf','C:/Windows/Fonts/arial.ttf'):
+    if Path(font).exists():
+        pdfmetrics.registerFont(TTFont('Approval',font))
+        break
+
+def words(value):
+    return re.findall(r'[а-яa-z0-9]+',str(value or '').casefold().replace('ё','е'))
+
+def warehouses(rows):
+    return {r['identity'] for r in rows}
+
+def valid_company_inn(value):
+    weights=(2,4,10,3,5,9,4,6,8)
+    return bool(re.fullmatch(r'[0-9]{10}',value)) and len(set(value))>1 and (
+        sum(int(x)*w for x,w in zip(value,weights))%11%10==int(value[-1]))
+
+def company(value):
+    return ' '.join(x for x in words(value) if x not in {'ооо','ао','пао','зао','ип'})
+
+def resolve(rows, linked, text, filename):
+    # The legal address alone never identifies the warehouse.
+    inns={str(s.get('inn')) for s in linked if s.get('inn')}
+    known={r['inn'] for r in rows if r['inn']}
+    found=known.intersection(re.findall(r'(?<!\d)(?:\d{10}|\d{12})(?!\d)',text))
+    if len(inns)==1 and not inns & known:
+        inn=next(iter(inns))
+        # Never substitute a buyer's INN for a known vendor.
+        names={company(s.get('supplier')) for s in linked}
+        if (valid_company_inn(inn) and not found and names and '' not in names and
+                rows and all(r['inn'] for r in rows) and
+                not any(company(r.get('supplier')) in names for r in rows)):
+            return 'outside',f'ИНН {inn} отсутствует в КАЦ. КП оставлено без отметки'
+        return 'unknown','ИНН из КП не найден в КАЦ. Проверьте реквизиты'
+    keys=inns & known or found
+    if len(keys)!=1 or len(inns)>1:
+        return 'unknown','Нет однозначного ИНН в КАЦ и КП'
+    inn=next(iter(keys))
+    candidates=[r for r in rows if r['inn']==inn]
+    docs=[s for s in linked if s.get('inn')==inn or not s.get('inn')]
+    kpps={s['kpp'] for s in docs if s.get('kpp')}
+    exact=[r for r in candidates if r['kpp'] in kpps]
+    reason='ИНН и КПП' if exact else 'ИНН'
+    if len(kpps)>1:return 'unknown','Разные КПП в одном документе'
+    if exact:
+        candidates=exact
+    elif kpps and any(r['kpp'] for r in candidates):
+        proof=set(re.findall(r'(?<!\d)\d{9}(?!\d)',text))
+        exact=[r for r in candidates if r['kpp'] in proof]
+        if exact:
+            candidates=exact
+            reason='КПП из текста PDF'
+        elif (len(warehouses(candidates))==1 and valid_company_inn(inn)
+              and all(company(d.get('supplier'))==company(candidates[0].get('supplier')) and
+                      company(d.get('supplier')) for d in docs)
+              and all(not d.get('warehouse_address') for d in docs)):
+            reason=f"ИНН и название совпали, один склад. КПП в КП {next(iter(kpps))}, в КАЦ {candidates[0]['kpp']}"
+        else:
+            return 'unknown','КПП отличается от КАЦ. Уточните склад'
+    addresses=[set(words(s['warehouse_address'])) for s in docs if s.get('warehouse_address')]
+    if addresses:
+        matched=[]
+        for r in candidates:
+            tokens={x for x in words(r['warehouse']) if len(x)>3}
+            tokens-=set(words('область край район город село поселок деревня улица республика округ'))
+            if tokens and all(tokens & a for a in addresses):
+                matched.append(r)
+        if not matched:
+            from approval import region_of, warehouse_zone
+            row=candidates[0]
+            region=row.get('warehouse_region')
+            zone=str(row.get('warehouse_zone') or '')
+            if (len(warehouses(candidates))==1 and region and zone and
+                all(region_of(d['warehouse_address'])==region and
+                    warehouse_zone(d['warehouse_address'],region)==zone
+                    for d in docs if d.get('warehouse_address'))):
+                return row['status'],f"Адреса различаются, совпадают регион и зона {zone} · {row['warehouse']}"
+            return 'unknown','Адрес склада расходится с КАЦ'
+        candidates=matched
+    if len(warehouses(candidates))>1:
+        code=r'(?<![а-яa-z])(?:ткр\s*\d+(?:\.\d+)?|пос|подд|оос)(?![а-яa-z0-9])'
+        codes=lambda v:{x.replace(' ','') for x in re.findall(code,v.lower())}
+        sections=[r for r in candidates if codes(r.get('heading','')) & codes(filename)]
+        if sections:
+            candidates=sections
+            reason+=' и раздел КАЦ'
+        if len(warehouses(candidates))>1:
+            terms=set(words(text))
+            materials=[r for r in candidates if len({w for w in words(r['resource']) if len(w)>=4} & terms)>=3]
+            if materials:
+                candidates=materials
+                reason+=' и материалы КП'
+    if len(warehouses(candidates))!=1:
+        return 'unknown','Несколько складов. Проверьте раздел и материалы'
+    row=candidates[0]
+    return row['status'],reason+' · '+row['warehouse']
+
+def block(role,name):
+    first,comma,second=role.partition(',')
+    lines=['Согласовано:',first.strip()+comma,(second.strip()+'  ' if second.strip() else '')+'_________________ '+name.strip()]
+    size=min(10,4650/max(pdfmetrics.stringWidth(s,'Approval',1) for s in lines))
+    if size<8 or not first.strip():
+        raise ValueError('Уточните или сократите должность и ФИО')
+    return lines,size,int(max(pdfmetrics.stringWidth(s,'Approval',size) for s in lines))+5
+
+def locate(gray,width,height,length,position):
+    # Search all blank bands, including beside short footers.
+    mask=cv2.medianBlur(gray,3)<223
+    scale=gray.shape[1]/width
+    if length+20>width or height<60:return
+    top,bottom=9,int(height)-49
+    if position=='top':bottom=min(bottom,int(height*.33)-40)
+    if position=='bottom':top=max(top,int(height*.67))
+    if position=='middle':top,bottom=int(height*.33),int(height*.67)-40
+    for x in dict.fromkeys([min(58,int(width)-length-10),10,int(width)-length-10]):
+        counts=np.count_nonzero(mask[:,int(x*scale):int((x+length)*scale)],axis=1)
+        total=np.cumsum(np.r_[0,counts])
+        for y in range(bottom,top-1,-1):
+            if total[int((y+40)*scale)]==total[int(y*scale)]:
+                return x,y
+
+def label(page,spot,lines,size):
+    if page.rotation:page.transfer_rotation_to_content()
+    box=page.cropbox
+    buf=BytesIO()
+    c=canvas.Canvas(buf,pagesize=(float(box.width),float(box.height)))
+    c.setFont('Approval',size)
+    for i,line in enumerate(lines):
+        c.drawString(spot[0]+2,float(box.height)-spot[1]-11-12*i,line)
+    c.save()
+    page.merge_translated_page(PdfReader(buf).pages[0],float(box.left),float(box.bottom))
+
+def process(data,suppliers,role,name,manifest=None,filename='',choice=None,preview=False):
+    from approval import manifest_suppliers
+    choice=choice or {}
+    digest=hashlib.sha256(data).hexdigest()
+    linked=[s for sha,s in manifest_suppliers(manifest) if sha==digest]
+    reader=PdfReader(BytesIO(data))
+    writer=None if preview else PdfWriter(clone_from=reader)
+    texts=[p.extract_text() or '' for p in reader.pages]
+    status,reason=resolve(suppliers,linked,'\n'.join(texts),filename)
+    stats=dict(pages=len(texts),existing=0,added=0,review=0,local=0,skipped=0,status=status,reason=reason,details=[])
+    signed=bool(re.search(rb'/ByteRange\s*\[',data))
+    with pdfium.PdfDocument(data) as rendered:
+        for i,(page,text) in enumerate(zip(reader.pages,texts)):
+            action=choice.get('action','auto')
+            why=reason
+            plain=' '.join(words(text))
+            roles=['управления городского развития',' '.join(words(role))]
+            existing=any(r and re.search(r'согласованн?о .{0,180}'+re.escape(r),plain) for r in roles)
+            point=None
+            if not existing:
+                p=rendered[i]
+                w,h=p.get_size()
+                if min(w,h)<50 or max(w,h)/min(w,h)>10:raise ValueError('Нестандартные размеры страницы')
+                gray=np.asarray(p.render(scale=min(1.6,2200/max(w,h))).to_pil().convert('L'))
+                confidence=score(gray)
+                existing=confidence>=.62
+            if existing:
+                key,why='existing','Уже есть блок согласования'
+            elif action=='skip':
+                key,why='skipped','Пропущено вручную'
+            elif status=='outside' and action!='include':
+                key='skipped'
+            elif status=='local' and action!='include':
+                key='local'
+            elif signed:
+                key,why='review','Электронная подпись. Оригинал сохранён'
+            elif status!='foreign' and action!='include':
+                key='review'
+            elif confidence>=.55:
+                key,why='review','Возможна существующая отметка'
+            else:
+                lines,size,length=block(role,name)
+                point=locate(gray,w,h,length,choice.get('position','auto'))
+                # Reserve a footer on dense scans without changing the sheet size.
+                reserve=(not point and choice.get('position','auto')=='auto'
+                         and not text.strip() and not page.get('/Annots')
+                         and page.cropbox==page.mediabox and float(page.cropbox.left)==0
+                         and float(page.cropbox.bottom)==0 and h>=700 and w>=length+20
+                         and float(page.get('/UserUnit',1))==1)
+                if reserve:
+                    point=(min(58,int(w)-length-10),int(h)-49)
+                    if writer:
+                        target=writer.pages[i]
+                        if target.rotation:target.transfer_rotation_to_content()
+                        factor=(h-54)/h
+                        target.add_transformation(Transformation().scale(factor).translate((1-factor)*w/2,54))
+                if point:
+                    key,why='added',('Скан уменьшен пропорционально для поля внизу' if reserve else 'Место найдено')
+                    if not preview:label(writer.pages[i],point,lines,size)
+                else:
+                    key,why='review','Нет свободного места для блока'
+            stats[key]+=1
+            stats['details'].append(dict(page=i+1,state=key,message=why,point=point))
+    if preview or not stats['added']:return data,stats
+    output=BytesIO()
+    writer.write(output)
+    return output.getvalue(),stats
+
