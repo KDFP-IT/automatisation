@@ -143,7 +143,7 @@ def create_kac_app():
                             jobs[key].update(stage=line.split(":")[1])
                     elif line.startswith("KAC:notice "):
                         with lock:
-                            jobs[key]["warnings"] = [line.removeprefix("KAC:notice ")]
+                            jobs[key].setdefault("warnings", []).append(line.removeprefix("KAC:notice "))
                     elif re.match(r"^Раздел\s+\d+\s+—", line):
                         with lock:
                             job = jobs[key]
@@ -201,7 +201,7 @@ def create_kac_app():
                         error=status.get("error"),
                         details={"sections": status.get("sections")} if status.get("sections") else None)
 
-    def edit_job(key, action, pages, label):
+    def edit_job(key, action, pages, label, insertion):
         folder = root / key
         with lock:
             jobs[key].update(status="processing", stage="editing", progress=0.5)
@@ -213,7 +213,7 @@ def create_kac_app():
             else:
                 from assemble import edit_pdf
                 warnings = []
-                count, removed, added = edit_pdf(folder, action, pages, label=label, notices=warnings)
+                count, removed, added = edit_pdf(folder, action, pages, label=label, notices=warnings, insertion=insertion)
                 status = dict(status="done", stage="done", progress=1, pages=count,
                               warnings=warnings, removed=removed, added=added, has_xlsx=False)
         except ValueError as error:
@@ -312,6 +312,9 @@ def create_kac_app():
                 any(type(n) is not int or n < 0 for n in section_numbers)):
             return jsonify(error="Проверьте номера папок разделов."), 400
         action = data.get("action", "assemble")
+        insertion = data.get("insertion", "auto")
+        if insertion not in ("new","continue","auto"):
+            return jsonify(error="Укажите, добавляется новое КП или продолжение."), 400
         pages = data.get("pages", "")
         revision = data.get("revision")
         owner = session.setdefault("owner", secrets.token_hex(16))
@@ -339,6 +342,7 @@ def create_kac_app():
             folder.mkdir()
             uploads[key] = Upload(folder, owner, count, action=action, pages=pages,
                                   original=data.get("original") is True)
+            uploads[key].insertion = insertion
             uploads[key].check_sections = section_numbers
             uploads[key].includes_excel = data.get("workbook") is True
             if revision:
@@ -407,7 +411,7 @@ def create_kac_app():
                 if transfer.action == "assemble":
                     pool.submit(run_job, key, transfer.sections, transfer.original)
                 else:
-                    pool.submit(edit_job, key, transfer.action, transfer.pages, transfer.label)
+                    pool.submit(edit_job, key, transfer.action, transfer.pages, transfer.label, transfer.insertion)
             except RuntimeError:
                 jobs.pop(key)
                 raise

@@ -9,13 +9,13 @@ const operation = ref(''), pendingMessage = ref(''), dragActive = ref(false), ch
 const restoring = ref(true), stopping = ref(false)
 let timer, poller, disposed = false
 const columns = ['Наименование', 'Единица измерения', 'Стоимость материала', 'НДС', 'ИНН поставщика', 'КПП поставщика', 'Дата выставления КП', 'Примечание']
-const ready = computed(() => config.value?.configured && !restoring.value)
+const ready = computed(() => !!config.value && !restoring.value)
 const totalSize = computed(() => files.value.reduce((sum, f) => sum + f.size, 0))
 const timeLabel = computed(() => `${Math.floor(elapsed.value / 60)} мин ${elapsed.value % 60} с`)
 const documents = computed(() => status.value?.documents || [])
 const runningDocuments = computed(() => documents.value.filter(doc => doc.state === 'processing').length)
 const waitingDocuments = computed(() => documents.value.filter(doc => doc.state === 'pending').length)
-const readyDocuments = computed(() => documents.value.filter(doc => doc.rows.length).length)
+const readyDocuments = computed(() => documents.value.filter(doc => doc.rows.length || doc.draft).length)
 const routes = computed(() => documents.value.flatMap(doc => doc.routes || []))
 const routeHeaders = computed(() => ['Адрес отправления', 'Адрес объекта', 'Примечание',
   ...(routes.value.some(r => r.length > 3) ? ['ИНН', 'КПП'] : [])])
@@ -160,7 +160,7 @@ async function refine() {
       </UCard>
       <UCard>
         <template #header><h2 class="text-xl font-semibold text-highlighted">Что формируется</h2></template>
-        <UAlert v-if="config && !config.configured" class="mb-4" color="warning" description="Подключение к модели ещё не настроено. Обратитесь к администратору."/>
+        <UAlert v-if="config && !config.configured" class="mb-4" color="warning" description="Модель не настроена. Доступна выгрузка текста без проверки цен."/>
         <div class="flex items-center gap-2"><UIcon name="i-lucide-file-spreadsheet" class="size-5 text-primary"/><h3 class="font-semibold">Материалы для КАЦ</h3></div>
         <ul class="mt-2 divide-y divide-default text-sm text-muted"><li v-for="column in columns" :key="column" class="py-2">{{ column }}</li></ul>
         <div class="mt-5 border-t border-default pt-4"><div class="flex items-center gap-2"><UIcon name="i-lucide-file-spreadsheet" class="size-5 text-primary"/><h3 class="font-semibold">Адреса для транспортных схем</h3></div><ul class="mt-2 divide-y divide-default text-sm text-muted"><li v-for="column in ['Адрес отправления', 'Адрес объекта', 'Примечание']" :key="column" class="py-2">{{ column }}</li></ul></div>
@@ -170,7 +170,7 @@ async function refine() {
             <li>До {{ config?.file_workers || 4 }} КП одновременно на всех пользователей. Свободные места распределяются равномерно, по мере завершения файлов.</li>
             <li>Можно закрыть или обновить страницу. При возвращении активная сессия восстановится.</li>
             <li>При остановке текущие операции завершаются, готовые результаты доступны для скачивания.</li>
-            <li>Читаемые PDF сначала обрабатывает модель. Для сканов и сомнительных результатов применяется OCR.</li>
+            <li>Читаемые PDF сначала обрабатывает модель. На сканах программа распознаёт текст. Если модель недоступна, можно скачать Excel с текстом по страницам без проверки цен.</li>
             <li>После завершения список загрузки очищается. Последний результат доступен в течение часа.</li>
           </ul>
         </details>
@@ -188,11 +188,12 @@ async function refine() {
         <div class="overflow-auto"><table class="w-full min-w-[560px] text-left text-sm"><thead class="bg-muted"><tr><th v-for="column in routeHeaders" :key="column" class="p-3">{{ column }}</th></tr></thead><tbody class="divide-y divide-default"><tr v-for="(row,i) in routes" :key="i"><td v-for="(column,j) in routeHeaders" :key="column" class="p-3 align-top" :class="!row[j] && j<2 ? 'text-warning' : ''">{{ row[j] || (j<2 ? 'Не указан' : '') }}</td></tr></tbody></table></div>
         <p v-if="routes.some(r => !r[0] || !r[1])" class="border-t border-default p-3 text-xs text-warning">Дополните адреса в Excel или при загрузке в «Транспортные схемы».</p>
       </div>
-      <div v-if="status.total > 1 || operation === 'files'" class="mb-5 overflow-hidden rounded-lg border border-default">
+      <div v-if="status.total > 1 || operation === 'files' || documents.some(d=>d.draft)" class="mb-5 overflow-hidden rounded-lg border border-default">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-default p-3"><h3 class="font-semibold">Коммерческие предложения</h3><UButton :color="selectedDocument === null ? 'primary' : 'neutral'" :variant="selectedDocument === null ? 'solid' : 'outline'" size="sm" @click="selectedDocument=null"><UIcon name="i-lucide-file-spreadsheet" class="size-4"/>Все позиции</UButton></div>
         <div v-for="(doc,i) in documents" :key="i" class="flex flex-wrap items-center gap-3 border-b border-default p-3 last:border-b-0" :class="selectedDocument === i ? 'bg-muted' : ''">
-          <div class="grid size-9 shrink-0 place-items-center rounded-lg" :class="doc.state === 'complete' ? 'bg-success/10 text-success' : doc.state === 'failed' ? 'bg-error/10 text-error' : doc.state === 'processing' ? 'bg-primary/10 text-primary' : 'bg-muted text-muted'"><UIcon :name="doc.state === 'complete' ? 'i-lucide-circle-check' : doc.state === 'failed' ? 'i-lucide-circle-alert' : doc.state === 'processing' ? 'i-lucide-loader-circle' : 'i-lucide-file-text'" class="size-5" :class="doc.state === 'processing' ? 'motion-safe:animate-spin' : ''"/></div>
-          <div class="min-w-0 flex-1"><p class="break-all text-sm font-medium">{{ doc.name }}</p><p class="mt-1 text-xs text-muted">{{ doc.state === 'complete' ? `${doc.rows.length} позиций` : doc.stage || 'В очереди' }}</p></div>
+          <div class="grid size-9 shrink-0 place-items-center rounded-lg" :class="doc.state === 'complete' && !doc.draft ? 'bg-success/10 text-success' : doc.state === 'failed' ? 'bg-error/10 text-error' : doc.state === 'processing' ? 'bg-primary/10 text-primary' : 'bg-muted text-muted'"><UIcon :name="doc.state === 'complete' && !doc.draft ? 'i-lucide-circle-check' : doc.state === 'failed' ? 'i-lucide-circle-alert' : doc.state === 'processing' ? 'i-lucide-loader-circle' : 'i-lucide-file-text'" class="size-5" :class="doc.state === 'processing' ? 'motion-safe:animate-spin' : ''"/></div>
+          <div class="min-w-0 flex-1"><p class="break-all text-sm font-medium">{{ doc.name }}</p><p class="mt-1 text-xs text-muted">{{ doc.state === 'complete' && !doc.draft ? `${doc.rows.length} позиций` : doc.stage || 'В очереди' }}</p></div>
+          <UButton v-if="doc.draft" :to="`/kp/api/jobs/${jobId}/draft/${i}`" external download icon="i-lucide-download" size="sm">Excel с текстом</UButton>
           <template v-if="doc.rows.length"><UButton :color="selectedDocument === i ? 'primary' : 'neutral'" :variant="selectedDocument === i ? 'solid' : 'outline'" icon="i-lucide-eye" size="sm" @click="selectedDocument=i">Просмотр</UButton><UButton :to="`/kp/api/jobs/${jobId}/documents/${i}`" external download color="neutral" variant="outline" icon="i-lucide-download" size="sm">Excel</UButton></template>
         </div>
         <p v-if="status.revision > 1" class="border-t border-default p-3 text-xs text-muted">Отдельные Excel содержат первичные результаты. Изменения через чат применяются к сводной таблице.</p>

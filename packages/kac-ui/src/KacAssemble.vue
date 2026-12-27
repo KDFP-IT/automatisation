@@ -47,6 +47,7 @@ function chooseOffer(event) {
 }
 const replacement = ref()
 const action = ref('replace')
+const insertion = ref('new')
 const range = ref('')
 const pages = computed(() => range.value.trim().replace(/\s*[-–—]\s*/g, '-'))
 const summary = computed(() => {
@@ -149,7 +150,7 @@ const stageLabel = computed(() => {
   if (stage.value === 'spreadsheet') return 'Проверяю печать сводной таблицы'
   if (stage.value === 'upload') return 'Загружаю файлы'
   if (stage.value === 'queued') return 'Задача в очереди'
-  if (stage.value === 'editing') return 'Обновляю страницы PDF'
+  if (stage.value === 'editing') return 'Сверяю КП и обновляю страницы PDF'
   if (stage.value === 'exporting') return 'Собираю PDF и оглавление'
   if (stage.value === 'rendering') {
     const done = job.value?.sections_done ?? 0
@@ -252,6 +253,7 @@ function validate() {
   if (editing.value) {
     if (inspecting.value) found.push('Читаю страницы и ищу КП…')
     else if (!catalog.value) found.push('Загрузите готовый КАЦ в PDF или заполненный Word.')
+    if (action.value === 'insert' && insertion.value === 'new' && catalog.value?.offers.some(item => item.first <= Number(pages.value) && item.last > Number(pages.value))) found.push('Для нового КП выберите последний лист предложения или режим продолжения.')
     if (action.value === 'insert' && pages.value.includes('-')) found.push('Укажите один лист, после которого добавить страницы.')
     if (!/^[1-9]\d{0,5}(-[1-9]\d{0,5})?$/.test(pages.value)) {
       found.push('Укажите страницу или непрерывный диапазон, например 41 или 41–43.')
@@ -303,6 +305,7 @@ async function submit() {
   try {
     result.value = await run(editing.value ? {
       action: action.value,
+      insertion: action.value === 'insert' ? insertion.value : 'auto',
       pages: pages.value,
       revision: catalog.value.id,
       replacement: action.value !== 'delete' ? replacement.value : undefined
@@ -395,6 +398,14 @@ onMounted(async () => {
               <UInput id="kac-pages" v-model="range" placeholder="Например, 41 или 41–43" class="w-60" @input="error = ''; if (offerSelect) offerSelect.value = ''" />
             </div>
           </div>
+          <fieldset v-if="action === 'insert'" class="space-y-2 rounded-lg border border-default p-4">
+            <legend class="px-1 text-sm font-medium">Что добавляем</legend>
+            <div class="flex flex-wrap gap-4 text-sm">
+              <label class="flex items-center gap-2"><input v-model="insertion" type="radio" value="new">Новое КП</label>
+              <label class="flex items-center gap-2"><input v-model="insertion" type="radio" value="continue">Продолжение существующего КП</label>
+            </div>
+            <p class="text-sm text-muted">{{ insertion === 'new' ? 'Выберите последнее предложение перед вставкой. Новое КП получит отдельную закладку по имени PDF в том же разделе.' : 'Листы войдут в предложение на указанной странице. Его название и закладка сохранятся.' }}</p>
+          </fieldset>
           <p class="text-sm text-muted">Считайте от первой страницы файла, включая обложку. Ориентируйтесь на счётчик PDF, даже если на листе напечатан другой номер.</p>
           <div class="grid gap-5" :class="{ 'sm:grid-cols-2': action !== 'delete' }">
             <label v-for="slot in (action !== 'delete' ? ['book', 'replacement'] : ['book'])" :key="slot"
@@ -424,7 +435,7 @@ onMounted(async () => {
             <p v-else class="text-sm text-muted">В файле нет меток КП. Откройте предпросмотр и укажите страницы вручную.</p>
           </div>
           <UAlert color="info" variant="subtle" icon="i-lucide-info" title="Результат сохранится в новом PDF"
-            description="Все листы нового файла вставятся по порядку. Для КП с метками программа проверит нумерацию и ссылки оглавления. Для обычных страниц проверьте номера вручную." />
+            description="Все листы нового файла вставятся по порядку. Программа пересчитает сквозные номера и проверит переходы в содержании. У похожих листов программа сравнит текст. Сверьте отмеченные различия с оригиналом. Для изменения названий и состава разделов используйте исходный Word." />
           <div class="flex flex-wrap items-center justify-between gap-3">
             <p class="text-sm text-muted" aria-live="polite">{{ problems[0] || 'Готово к обработке' }}</p>
             <div class="flex gap-2">
@@ -712,7 +723,7 @@ onMounted(async () => {
         </div>
 
         <UAlert v-if="result.warnings?.length" class="mt-4" color="warning" variant="subtle" icon="i-lucide-triangle-alert"
-          :title="'Проверьте нумерацию страниц · ' + result.warnings.length">
+          :title="'Замечания по сборке · ' + result.warnings.length">
           <template #description>
             <ul class="max-h-44 space-y-2 overflow-auto">
               <li v-for="warning in result.warnings" :key="warning">{{ warning }}</li>

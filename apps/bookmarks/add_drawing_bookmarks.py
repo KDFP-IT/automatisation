@@ -241,7 +241,7 @@ def main(argv=None):
             csv_writer.writeheader()
             csv_writer.writerows(asdict(d) for d in drawings)
     if not drawings:
-        raise ValueError("Штампы не найдены. Для сканов требуется OCR; другой шаблон штампа требует настройки BOXES.")
+        raise ValueError("Штампы не найдены. Если это скан, сохраните PDF с распознанным текстом. Проверьте расположение штампа.")
     if problems and not args.allow_incomplete:
         raise ValueError("Есть неполные штампы. Проверьте список; PDF не записан. Для пропуска: --allow-incomplete")
     print(f"Найдено чертежей: {len(drawings)}; неполных штампов: {len(problems)}")

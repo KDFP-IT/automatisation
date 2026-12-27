@@ -30,7 +30,7 @@ async function postPart(url, body) {
   }
 }
 
-async function upload({ docx, xlsx, offers = [], original = false, action = 'assemble', pages = '', book, replacement, revision, sections }, onProgress, onWarnings) {
+async function upload({ docx, xlsx, offers = [], original = false, action = 'assemble', pages = '', insertion = 'auto', book, replacement, revision, sections }, onProgress, onWarnings) {
   const files = offers.map(({ file, path }) => ({ file, path, kind: 'offer' }))
   if (xlsx) files.unshift({ file: xlsx, path: xlsx.name, kind: 'xlsx' })
   if (docx) files.unshift({ file: docx, path: docx.name, kind: 'docx' })
@@ -39,7 +39,7 @@ async function upload({ docx, xlsx, offers = [], original = false, action = 'ass
   const total = files.reduce((sum, entry) => sum + entry.file.size, 0)
   const { id } = await request(`${api}/uploads`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ files: files.length, original, action, pages, revision, sections, workbook: Boolean(xlsx) })
+    body: JSON.stringify({ files: files.length, original, action, pages, insertion, revision, sections, workbook: Boolean(xlsx) })
   })
   const base = `${api}/uploads/${id}`
   let sent = 0

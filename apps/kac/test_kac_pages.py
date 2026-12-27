@@ -53,6 +53,79 @@ class PdfChangesTest(unittest.TestCase):
         self.assertEqual(edit_pdf(self.folder, "insert", "2"), (6, 0, 2))
         self.read([100, 200, 111, 222, 300, 400])
 
+    def test_index_after_insert_and_delete(self):
+        from shutil import copyfile
+        from pypdf.annotations import Link
+        from revision import apply_numbers, contents, footer_numbers
+
+        self.make_book("book", [595] * 5)
+        self.make_book("replacement", [595])
+        path = self.folder / "book.pdf"
+        writer = PdfWriter(clone_from=PdfReader(path))
+        for y in (95, 110):
+            writer.add_annotation(0, Link(rect=(40, y, 530, y+15), target_page_index=3))
+        writer.write(path)
+        changes = {i: [(None, i, ((555, 25), 11))] for i in range(1, 6)}
+        apply_numbers(path, changes, [])
+        import pypdfium2 as pdfium
+        from revision import draw_number
+        with pdfium.PdfDocument(path) as doc:
+            sheet = doc[0]
+            draw_number(doc, sheet, 520, 98, 11, 4)
+            sheet.gen_content()
+            doc.save(self.folder / 'linked.pdf')
+        copyfile(self.folder / 'linked.pdf', path)
+        for action, page, target in [("insert", "2", 5), ("delete", "3", 4)]:
+            warnings = []
+            edit_pdf(self.folder, action, page, notices=warnings)
+            self.assertEqual(warnings, [])
+            copyfile(self.folder / "result.pdf", path)
+            book = PdfReader(path)
+            self.assertEqual([(t, n) for _, t, n, _ in contents(path, book)], [(target, target)])
+            self.assertEqual([x[0] for x in footer_numbers(path, 1).values()],
+                             list(range(1, len(book.pages)+1)))
+
+    def test_renamed_copy_across_sections(self):
+        from assemble import duplicate_offers
+        first = self.folder / "book.pdf"
+        copy = self.folder / "renamed.pdf"
+        copy.write_bytes(first.read_bytes())
+        notices = duplicate_offers({1: ("", [first]), 2: ("", [copy])})
+        self.assertEqual(len(notices), 1)
+        self.assertIn("renamed.pdf", notices[0])
+
+    def test_offer_order(self):
+        from revision import order_warnings
+        rows = {1:("2","КП 2.11.1-2.14.1 А.pdf"),2:("2","КП 2.11.1-2.14.1 А.pdf"),
+                3:("2","КП 2.11.3 Б.pdf"),4:("2","КП 2.11.2 В.pdf"),
+                5:("2","КП 2.11.3 Г.pdf"),6:("3","КП 3.1 Д.pdf")}
+        warnings=list(order_warnings(rows))
+        self.assertEqual(len(warnings),3)
+        for word, warning in zip(("пропуск","порядок","повторяется"),warnings):
+            self.assertIn(word,warning)
+
+    def test_wrong_bookmark_destination(self):
+        from revision import verify_outline
+        with self.assertRaisesRegex(ValueError, "закладки"):
+            verify_outline(self.folder/"book.pdf", {}, [("Second",3)])
+
+    def test_duplicate_text_and_image(self):
+        from PIL import Image, ImageDraw
+        from revision import compare_candidates
+        scan = Image.new("L", (1200,1600))
+        changed = scan.copy()
+        ImageDraw.Draw(changed).rectangle((590,795,610,805),fill=255)
+        def fields(price):
+            return [(0,0,.1,.1,str(n)) for n in range(10,20)] + [
+                (.4,.49,.6,.51,price),(.4,.512,.6,.52,"7085,59")]
+        old = scan,fields("22818,88")
+        self.assertEqual(compare_candidates(old,old)[0],"same")
+        self.assertEqual(compare_candidates(old,(scan,[]))[0],"uncertain")
+        verdict, detail = compare_candidates(old,(changed,fields("24518,88")))
+        self.assertEqual(verdict,"changed")
+        self.assertIn("24518,88",detail)
+        self.assertNotIn("7085,59",detail)
+
     def test_bad_replacement(self):
         (self.folder / "replacement.pdf").write_bytes(b"not pdf")
         with self.assertRaisesRegex(ValueError, "Файл замены"):

@@ -23,7 +23,7 @@ def process(folder: Path):
         raise ValueError(f"В PDF больше {options['max_pages']} страниц. Разделите документ.")
     drawings, problems = scan(source, options["start"], options["end"], options["scale"])
     if not drawings:
-        raise ValueError("Чертежи не найдены. Нужен PDF с текстовым слоем и стандартным штампом 185 × 55 мм. Для скана сначала выполните OCR.")
+        raise ValueError("Чертежи не найдены. Нужен PDF с текстовым слоем и стандартным штампом 185 × 55 мм. Для скана сначала распознайте текст и сохраните PDF.")
     if problems and not options["allow_incomplete"]:
         details = "; ".join(f"стр. {page}: {fields}" for page, fields in problems[:10])
         raise ValueError("Есть неполные штампы: " + details + ". Проверьте PDF или разрешите пропуск в параметрах.")

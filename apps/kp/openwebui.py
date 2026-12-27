@@ -499,7 +499,7 @@ def recognize_pdf(content, visual_fragments=None):
         if page_fragments is not None:
             visual_fragments.extend((f'Страница {index + 1}. {label}', url) for label, url in page_fragments)
         if not ocr and not grid:
-            notices.append(f'Страница {index+1}: OCR не вернул текст.')
+            notices.append(f'Страница {index+1}: не удалось прочитать текст на изображении.')
         parts = [f'Страница {index+1}']
         if native: parts.append('Текстовый слой:\n'+native)
         if grid: parts.append('OCR изображения после выпрямления и удаления сетки (строки таблицы):\n'+grid)
@@ -508,6 +508,59 @@ def recognize_pdf(content, visual_fragments=None):
         if latin and latin != ocr: parts.append('Дополнительный OCR (английский, только для сверки латинской маркировки и цифр):\n'+latin)
         pages.append('\n'.join(parts))
     return '\n\n'.join(pages) if any('Текстовый слой:' in p or 'OCR изображения' in p for p in pages) else '', notices
+
+
+def local_draft(content, progress):
+    """Keep local text out of audited prices, routes and supplier records."""
+    import pypdfium2 as pdfium
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    book = Workbook()
+    sheet = book.active
+    sheet.title = 'Текст для проверки'
+    sheet.append(['Страница', 'Распознанный текст. Цены и НДС не проверены'])
+    sheet.column_dimensions['A'].width = 14
+    sheet.column_dimensions['B'].width = 112
+    sheet.freeze_panes = 'B2'
+    missing = []
+    count = 0
+    with PDF_LOCK, pdfium.PdfDocument(content) as doc:
+        pages = len(doc)
+    for i in range(pages):
+        progress(f'Читаем страницу {i+1} из {pages} без модели')
+        with PDF_LOCK, pdfium.PdfDocument(content) as doc:
+            with closing(doc[i]) as page, closing(page.get_textpage()) as text:
+                value = text.get_text_range().strip()
+                if sum(ch.isalnum() for ch in value)<80 or '\ufffd' in value:
+                    buf = BytesIO()
+                    with closing(page.render(scale=min(4.5,4800/max(page.get_size())))) as bitmap:
+                        bitmap.to_pil().save(buf,format='PNG')
+                else:
+                    buf = None
+        if buf:
+            try:
+                result = subprocess.run(['tesseract','stdin','stdout','-l','rus+eng','--psm','3'],
+                    input=buf.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=True)
+                value = result.stdout.decode('utf8','replace').strip() or value
+            except (OSError,subprocess.SubprocessError):
+                missing.append(i+1)
+        if not value:
+            missing.append(i+1)
+        else:
+            count += 1
+        for line in (value or 'Текст не удалось прочитать').splitlines():
+            if not line.strip():
+                continue
+            sheet.append([i+1,ILLEGAL_CHARACTERS_RE.sub('',line)[:32767]])
+            cell=sheet.cell(sheet.max_row,2)
+            cell.data_type='s'
+            cell.alignment=Alignment(wrap_text=True)
+    if not count:
+        raise ApiError('Не удалось прочитать текст. Проверьте качество скана и защиту PDF.')
+    out=BytesIO()
+    book.save(out)
+    return out.getvalue(), sorted(set(missing))
 
 
 def run(data, progress=lambda stage: None):
@@ -542,17 +595,17 @@ def run(data, progress=lambda stage: None):
 
     def prepare_ocr():
         nonlocal source_text, diagnostic, used_ocr
-        progress('OCR и подготовка изображений')
+        progress('Читаем текст на изображениях')
         used_ocr = True
         try:
             local_text, notices = recognize_pdf(content, visual_fragments)
             if local_text:
                 source_text = local_text + ('\n\nИсходный текст PDF:\n' + source_text if source_text.strip() else '')
-                diagnostic = f'Локальный OCR и текстовый слой: {len(local_text)} символов.'
+                diagnostic = f'Прочитано на сканах и в тексте PDF: {len(local_text)} символов.'
             if notices:
                 diagnostic += ' ' + ' '.join(notices)
         except Exception:
-            diagnostic += ' Локальный OCR недоступен: использован текст PDF.'
+            diagnostic += ' Распознавание изображений недоступно: использован текст PDF.'
 
     if not readable:
         prepare_ocr()
