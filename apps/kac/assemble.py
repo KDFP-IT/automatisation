@@ -1031,14 +1031,11 @@ def replace_sheet(writer, target, source):
         annotation.get_object()[NameObject("/P")] = target.indirect_reference
 
 
-def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto"):
+def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto", edits=None):
     from contextlib import ExitStack
     from pypdf import PdfReader, PdfWriter
 
-    if action not in ("replace", "delete", "insert"):
-        raise ValueError("Выберите замену или удаление страниц.")
-    first, *end = map(int, pages.split("-"))
-    last = end[0] if end else first
+    from uploads import parse_edits
     with ExitStack() as stack:
         def read(name, label):
             try:
@@ -1051,32 +1048,57 @@ def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto")
 
         book = read("book.pdf", "Готовый КАЦ")
         total = len(book.pages)
-        if not 1 <= first <= last <= total:
-            raise ValueError(f"В КАЦ {total} стр. Укажите страницы от 1 до {total} в порядке возрастания.")
-        if action == "insert":
-            if last != first:
-                raise ValueError("Для вставки укажите одну страницу, после которой добавить новые листы.")
-            first += 1
-        removed = last - first + 1
-        replacement = read("replacement.pdf", "Файл замены") if action != "delete" else None
-        added = len(replacement.pages) if replacement else 0
+        if edits is None:
+            edits, files = parse_edits([dict(action=action, pages=pages, insertion=insertion)], total)
+            if files:
+                files[0].update(file="replacement.pdf", label=label)
+
+        # Keep the original page objects for replacements to preserve link targets.
+        kept, positions, readers = [], {}, {}
+        cursor = 1
+        removed = added = 0
+        def keep_until(stop):
+            nonlocal cursor
+            for n in range(cursor, stop):
+                positions[n] = n + added - removed
+                kept.append(n - 1)
+            cursor = stop
+
+        for edit in edits:
+            first = edit["first"] + int(edit["action"] == "insert")
+            last = edit["last"]
+            keep_until(first)
+            size = last - first + 1
+            extra = 0
+            if edit.get("file"):
+                pdf = read(edit["file"], f"Действие {edit['index']}. Файл замены")
+                readers[edit["file"]] = pdf
+                extra = len(pdf.pages)
+            dest = first + added - removed
+            edit.update(start=first, dest=dest, added=extra)
+            keep_until(first + min(size, extra))
+            cursor = last + 1
+            removed += size
+            added += extra
+        keep_until(total + 1)
         count = total - removed + added
-        if not count:
-            raise ValueError("Вы выбрали все страницы для удаления. Оставьте хотя бы одну страницу КАЦ.")
         writer = PdfWriter()
-        kept = list(range(first - 1 + min(added, removed))) + list(range(last, total))
         writer.append(book, pages=kept)
-        if replacement:
+        for edit in edits:
+            if not edit["added"]:
+                continue
+            replacement = readers[edit["file"]]
+            size = edit["last"] - edit["start"] + 1
             for sheet in replacement.pages:
                 if sheet.rotation and not sheet.get("/Annots"):
                     sheet.transfer_rotation_to_content()
-            for index in range(min(added, removed)):
-                replace_sheet(writer, writer.pages[first - 1 + index], replacement.pages[index])
-            if added > removed:
-                writer.merge(last, replacement, pages=(removed, added), import_outline=False)
+            for index in range(min(edit["added"], size)):
+                replace_sheet(writer, writer.pages[edit["dest"] - 1 + index], replacement.pages[index])
+            if edit["added"] > size:
+                writer.merge(edit["dest"] - 1 + size, replacement, pages=(size, edit["added"]), import_outline=False)
         from revision import plan_revision
         expected, links, outline = {}, [], {}
-        changes = plan_revision(folder / "book.pdf", book, writer, first, last, added, label, notices, expected, links, outline, insertion)
+        changes = plan_revision(folder / "book.pdf", book, writer, edits, positions, notices, expected, links, outline)
         # Clone reachable pages only, without decoding JBIG2 scans for deduplication.
         from tempfile import TemporaryFile
         intermediate = stack.enter_context(TemporaryFile())
@@ -1184,12 +1206,24 @@ def tagged_offer_pages(pdf, *, summary=False, names=False):
     return sorted(visit(structure), key=lambda item: (item["physical"], item["section"], item["index"]))
 
 
-def restore_vector_summary(pdf, summary_pdf, *, original=False):
+def restore_vector_summary(pdf, summary_pdf, *, original=False, report=(), warnings=None):
     """Keep Writer's page references and use Calc's original page contents."""
     from pypdf import PdfReader, PdfWriter
     from pypdf.generic import NameObject
 
+    from revision import apply_numbers, footer_numbers, plan_summary_numbers, verify_revision
+    from pypdf.generic import TextStringObject
+    warnings = warnings if warnings is not None else []
     slots = tagged_offer_pages(pdf, summary=True)
+    changes, expected = {}, {}
+    if original:
+        offsets = {row["printed"] - row["physical"] for row in report if row.get("printed") is not None}
+        if len(offsets) != 1:
+            warnings.append("Не удалось определить сквозную нумерацию КАЦ. Проверьте номера листов сводной таблицы.")
+        else:
+            targets = {slot["index"]: slot["physical"] for slot in slots}
+            plan_summary_numbers(summary_pdf, targets, footer_numbers(summary_pdf, 1),
+                                 offsets.pop(), changes, expected, warnings)
     with summary_pdf.open("rb") as source, pdf.open("rb") as original_stream:
         summary = PdfReader(source)
         physical = [slot["physical"] for slot in slots]
@@ -1203,6 +1237,7 @@ def restore_vector_summary(pdf, summary_pdf, *, original=False):
             page = writer.pages[slot["physical"] - 1]
             if original:
                 replace_sheet(writer, page, sheet)
+                page[NameObject("/KacSummary")] = TextStringObject("1")
                 continue
             if any(abs(float(a) - float(b)) > 3 for a, b in zip(page.mediabox, sheet.mediabox)):
                 raise ValueError("Размер страницы сводной таблицы в итоговом PDF отличается от A3.")
@@ -1215,6 +1250,10 @@ def restore_vector_summary(pdf, summary_pdf, *, original=False):
         with pdf.with_suffix(".vector.pdf").open("wb") as output:
             writer.write(output)
     pdf.with_suffix(".vector.pdf").replace(pdf)
+    if changes:
+        apply_numbers(pdf, changes, warnings)
+    if expected:
+        verify_revision(pdf, expected, [])
 
 
 def check_pagination(sections, report, warnings):
@@ -1445,12 +1484,12 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
     if workbook:
         check_office(workbook)
     check_pdfs(source_sections)
-    from revision import order_warnings
+    from revision import order_warnings, Remark, split_notices
     duplicates = duplicate_offers(source_sections)
     entries = [(str(section),offer.name) for section,(_,files) in source_sections.items() for offer in files]
     duplicates.extend(order_warnings(dict(enumerate(entries,1))))
     for message in duplicates:
-        print("KAC:notice " + message, flush=True)
+        print(("KAC:remark " if isinstance(message, Remark) else "KAC:notice ") + message, flush=True)
     with TemporaryDirectory(dir=output.parent, prefix=".kac-") as temporary:
         work = Path(temporary)
         result = work / "result"
@@ -1479,15 +1518,17 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
         pdf = docx.with_suffix(".pdf")
         write_document(source, docx, titles, sections, single, summary_pages, summary_title)
         print("Обновление оглавления и экспорт PDF…")
-        warnings = duplicates
+        warnings = preliminary + duplicates
         pages = check_pagination(sections, export(docx, pdf, work / "pages.json"), warnings)
+        if summary_pages:
+            restore_vector_summary(pdf, work / "summary.pdf", original=original, report=pages, warnings=warnings)
         if warnings:
-            (result / "warnings.json").write_text(json.dumps(warnings, ensure_ascii=False), encoding="utf-8")
+            for category, messages in split_notices(warnings).items():
+                if messages:
+                    (result / f"{category}.json").write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
             for warning in warnings:
                 print(warning)
         rows = [row for section_rows in sections.values() for row in section_rows]
-        if summary_pages:
-            restore_vector_summary(pdf, work / "summary.pdf", original=original)
         with pdfium.PdfDocument(pdf) as exported:
             if len(exported) < pages[-1]["physical"]:
                 raise ValueError("В PDF отсутствуют страницы из отчёта экспорта.")

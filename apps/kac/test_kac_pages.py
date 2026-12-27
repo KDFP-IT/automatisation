@@ -25,6 +25,27 @@ class PdfChangesTest(unittest.TestCase):
         self.assertEqual([page.mediabox.width for page in reader.pages], expected)
         return reader
 
+    def test_batch_original_coordinates(self):
+        from uploads import parse_edits
+        edits, _ = parse_edits([
+            dict(action="replace", pages="4"),
+            dict(action="insert", pages="2"),
+            dict(action="delete", pages="1, 3"),
+        ], 4)
+        self.make_book("replacement-0", [444])
+        self.make_book("replacement-1", [210, 220])
+        self.assertEqual(edit_pdf(self.folder, "batch", "", edits=edits), (4, 3, 3))
+        reader = self.read([200, 210, 220, 444])
+        self.assertEqual(reader.get_destination_page_number(reader.outline[0]), 0)
+
+    def test_conflicts(self):
+        from uploads import parse_edits
+        for pages in ("1,1", "1–3, 3", "1,2–4", "0", "5"):
+            with self.assertRaises(ValueError):
+                parse_edits([dict(action="delete", pages=pages)], 4)
+        with self.assertRaises(ValueError):
+            parse_edits([dict(action="insert", pages="2"), dict(action="replace", pages="1-2")], 4)
+
     def test_replace_and_keep_destination(self):
         self.make_book("replacement", [111])
         self.assertEqual(edit_pdf(self.folder, "replace", "2-3"), (3, 2, 1))
@@ -125,6 +146,116 @@ class PdfChangesTest(unittest.TestCase):
         self.assertEqual(verdict,"changed")
         self.assertIn("24518,88",detail)
         self.assertNotIn("7085,59",detail)
+
+    def test_scan_header_not_product_code(self):
+        from revision import matching_details
+        fields = [(0,.15,.2,.17,"995/303"), (.7,.154,.9,.169,"07.08.2026"),
+                  (.3,.308,.4,.32,"27/4200")]
+        fields += [(0,.5,.5,.6,f"{i},00") for i in range(10,18)]
+        verdict, reason = matching_details(fields,fields.copy())
+        self.assertEqual(verdict, "same")
+        self.assertIn("995/303", reason)
+        self.assertNotIn("27/4200", reason)
+        for index, value in [(0,"995/304"),(1,"08.08.2026"),(-1,"18,00")]:
+            other = fields.copy()
+            other[index] = (*fields[index][:4],value)
+            self.assertEqual(matching_details(fields,other)[0], "uncertain")
+
+    def test_clipped_layer_moves_with_sheet(self):
+        import pypdfium2 as pdfium
+        from revision import group_page_content, apply_numbers
+        from pypdf.generic import DecodedStreamObject, NameObject
+        writer = PdfWriter()
+        page = writer.add_blank_page(500,500)
+        stream = DecodedStreamObject()
+        stream.set_data(b"q 50 10 100 20 re W n 0 0 500 500 re f Q\n")
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        group_page_content(writer,page)
+        path = self.folder/"clip.pdf"
+        writer.write(path)
+        apply_numbers(path,{1:[(None,1,((470,25),11))]},[])
+        with pdfium.PdfDocument(path) as doc:
+            sheet = doc[0]
+            bitmap = sheet.render(scale=1,grayscale=True)
+            image = bitmap.to_pil()
+            self.assertLess(image.getpixel((100,423)),50)
+            self.assertGreater(image.getpixel((100,480)),200)
+            self.assertGreater(image.getpixel((300,423)),200)
+
+    def test_missing_offer_number(self):
+        from revision import order_warnings
+        message, = order_warnings({42:("2","source1.pdf")})
+        self.assertIn("В имени файла",message)
+        self.assertIn("КП 2.1",message)
+
+    def test_table_digit_is_not_footer(self):
+        from revision import footer_numbers
+        from pypdf.generic import DecodedStreamObject, NameObject, DictionaryObject
+        writer = PdfWriter()
+        for grid in (True, False):
+            page = writer.add_blank_page(595,842)
+            font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                                     NameObject("/Subtype"): NameObject("/Type1"),
+                                     NameObject("/BaseFont"): NameObject("/Helvetica")})
+            page[NameObject("/Resources")] = DictionaryObject({
+                NameObject("/Font"): DictionaryObject({NameObject("/F"):font})})
+            stream = DecodedStreamObject()
+            lines = b"503 23 m 503 720 l S 525 23 m 525 720 l S 10 23 m 525 23 l S 10 57 m 525 57 l S "
+            stream.set_data((lines if grid else b"") + b"BT /F 5 Tf 512 51 Td (2) Tj ET")
+            page[NameObject("/Contents")] = writer._add_object(stream)
+        path = self.folder/"table.pdf"
+        writer.write(path)
+        self.assertEqual(list(footer_numbers(path,1)), [2])
+
+    def test_original_excel_numbering_and_repair(self):
+        from unittest.mock import patch
+        from assemble import restore_vector_summary
+        from revision import footer_numbers, apply_numbers
+        path = self.folder/"book.pdf"
+        self.make_book("book", [595]*5)
+        self.make_book("summary", [1191,1191])
+        apply_numbers(path,{n:[(None,n-1,((550,25),11))] for n in (2,5)},[])
+        slots = [dict(index=1,physical=3),dict(index=2,physical=4)]
+        with patch("assemble.tagged_offer_pages",return_value=slots):
+            restore_vector_summary(path,self.folder/"summary.pdf",original=True,
+                                   report=[dict(physical=5,printed=4)])
+        self.assertEqual([x[0] for x in footer_numbers(path,1).values()],[1,2,3,4])
+        writer = PdfWriter(clone_from=path)
+        writer.pages[2].replace_contents(None)
+        writer.write(self.folder/"legacy.pdf")
+        (self.folder/"legacy.pdf").replace(path)
+        self.make_book("replacement",[595])
+        edit_pdf(self.folder,"insert","2")
+        result = self.folder/"result.pdf"
+        self.assertEqual([x[0] for x in footer_numbers(result,1).values()],[1,2,3,4,5])
+        self.assertEqual(PdfReader(result).pages[3].mediabox.width,1191)
+
+    def test_summary_without_space_warns(self):
+        from revision import plan_summary_numbers
+        from pypdf.generic import DecodedStreamObject, NameObject
+        writer = PdfWriter()
+        page = writer.add_blank_page(595,842)
+        stream = DecodedStreamObject()
+        stream.set_data(b"0 0 595 50 re f")
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        path = self.folder/"full.pdf"
+        writer.write(path)
+        changes, expected, warnings = {}, {}, []
+        plan_summary_numbers(path,{1:9},{},-1,changes,expected,warnings)
+        self.assertFalse(changes)
+        self.assertFalse(expected)
+        self.assertIn("номер 8",warnings[0])
+
+    def test_separate_messages_by_severity(self):
+        from revision import order_warnings, split_notices
+        groups = split_notices(order_warnings({
+            1: ("2", "КП 2.1 А.pdf"), 2: ("2", "КП 2.3 Б.pdf"),
+            3: ("2", "source.pdf"), 4: ("2", "КП 2.1 В.pdf")}))
+        self.assertEqual(len(groups["remarks"]), 2)
+        self.assertIn("Возможен пропуск", groups["remarks"][0])
+        self.assertIn("В имени файла", groups["remarks"][1])
+        self.assertEqual(len(groups["warnings"]), 1)
+        self.assertIn("повторяется", groups["warnings"][0])
 
     def test_bad_replacement(self):
         (self.folder / "replacement.pdf").write_bytes(b"not pdf")
