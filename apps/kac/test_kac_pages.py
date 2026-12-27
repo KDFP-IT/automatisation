@@ -25,6 +25,27 @@ class PdfChangesTest(unittest.TestCase):
         self.assertEqual([page.mediabox.width for page in reader.pages], expected)
         return reader
 
+    def test_batch_original_coordinates(self):
+        from uploads import parse_edits
+        edits, _ = parse_edits([
+            dict(action="replace", pages="4"),
+            dict(action="insert", pages="2"),
+            dict(action="delete", pages="1, 3"),
+        ], 4)
+        self.make_book("replacement-0", [444])
+        self.make_book("replacement-1", [210, 220])
+        self.assertEqual(edit_pdf(self.folder, "batch", "", edits=edits), (4, 3, 3))
+        reader = self.read([200, 210, 220, 444])
+        self.assertEqual(reader.get_destination_page_number(reader.outline[0]), 0)
+
+    def test_conflicts(self):
+        from uploads import parse_edits
+        for pages in ("1,1", "1–3, 3", "1,2–4", "0", "5"):
+            with self.assertRaises(ValueError):
+                parse_edits([dict(action="delete", pages=pages)], 4)
+        with self.assertRaises(ValueError):
+            parse_edits([dict(action="insert", pages="2"), dict(action="replace", pages="1-2")], 4)
+
     def test_replace_and_keep_destination(self):
         self.make_book("replacement", [111])
         self.assertEqual(edit_pdf(self.folder, "replace", "2-3"), (3, 2, 1))

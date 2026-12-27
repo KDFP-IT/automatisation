@@ -1031,14 +1031,11 @@ def replace_sheet(writer, target, source):
         annotation.get_object()[NameObject("/P")] = target.indirect_reference
 
 
-def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto"):
+def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto", edits=None):
     from contextlib import ExitStack
     from pypdf import PdfReader, PdfWriter
 
-    if action not in ("replace", "delete", "insert"):
-        raise ValueError("Выберите замену или удаление страниц.")
-    first, *end = map(int, pages.split("-"))
-    last = end[0] if end else first
+    from uploads import parse_edits
     with ExitStack() as stack:
         def read(name, label):
             try:
@@ -1051,32 +1048,57 @@ def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto")
 
         book = read("book.pdf", "Готовый КАЦ")
         total = len(book.pages)
-        if not 1 <= first <= last <= total:
-            raise ValueError(f"В КАЦ {total} стр. Укажите страницы от 1 до {total} в порядке возрастания.")
-        if action == "insert":
-            if last != first:
-                raise ValueError("Для вставки укажите одну страницу, после которой добавить новые листы.")
-            first += 1
-        removed = last - first + 1
-        replacement = read("replacement.pdf", "Файл замены") if action != "delete" else None
-        added = len(replacement.pages) if replacement else 0
+        if edits is None:
+            edits, files = parse_edits([dict(action=action, pages=pages, insertion=insertion)], total)
+            if files:
+                files[0].update(file="replacement.pdf", label=label)
+
+        # Keep the original page objects for replacements to preserve link targets.
+        kept, positions, readers = [], {}, {}
+        cursor = 1
+        removed = added = 0
+        def keep_until(stop):
+            nonlocal cursor
+            for n in range(cursor, stop):
+                positions[n] = n + added - removed
+                kept.append(n - 1)
+            cursor = stop
+
+        for edit in edits:
+            first = edit["first"] + int(edit["action"] == "insert")
+            last = edit["last"]
+            keep_until(first)
+            size = last - first + 1
+            extra = 0
+            if edit.get("file"):
+                pdf = read(edit["file"], f"Действие {edit['index']}. Файл замены")
+                readers[edit["file"]] = pdf
+                extra = len(pdf.pages)
+            dest = first + added - removed
+            edit.update(start=first, dest=dest, added=extra)
+            keep_until(first + min(size, extra))
+            cursor = last + 1
+            removed += size
+            added += extra
+        keep_until(total + 1)
         count = total - removed + added
-        if not count:
-            raise ValueError("Вы выбрали все страницы для удаления. Оставьте хотя бы одну страницу КАЦ.")
         writer = PdfWriter()
-        kept = list(range(first - 1 + min(added, removed))) + list(range(last, total))
         writer.append(book, pages=kept)
-        if replacement:
+        for edit in edits:
+            if not edit["added"]:
+                continue
+            replacement = readers[edit["file"]]
+            size = edit["last"] - edit["start"] + 1
             for sheet in replacement.pages:
                 if sheet.rotation and not sheet.get("/Annots"):
                     sheet.transfer_rotation_to_content()
-            for index in range(min(added, removed)):
-                replace_sheet(writer, writer.pages[first - 1 + index], replacement.pages[index])
-            if added > removed:
-                writer.merge(last, replacement, pages=(removed, added), import_outline=False)
+            for index in range(min(edit["added"], size)):
+                replace_sheet(writer, writer.pages[edit["dest"] - 1 + index], replacement.pages[index])
+            if edit["added"] > size:
+                writer.merge(edit["dest"] - 1 + size, replacement, pages=(size, edit["added"]), import_outline=False)
         from revision import plan_revision
         expected, links, outline = {}, [], {}
-        changes = plan_revision(folder / "book.pdf", book, writer, first, last, added, label, notices, expected, links, outline, insertion)
+        changes = plan_revision(folder / "book.pdf", book, writer, edits, positions, notices, expected, links, outline)
         # Clone reachable pages only, without decoding JBIG2 scans for deduplication.
         from tempfile import TemporaryFile
         intermediate = stack.enter_context(TemporaryFile())

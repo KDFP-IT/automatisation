@@ -30,6 +30,7 @@ class Upload:
     def __init__(self, folder: Path, owner, count, *, action="assemble", pages="", original=False):
         self.revision = None
         self.label = ""
+        self.batch = []
         self.action = action
         self.pages = pages
         self.original = original
@@ -66,6 +67,10 @@ class Upload:
             target = self.folder / (expected + (".docx" if word else ".pdf"))
             if expected == "replacement":
                 self.label = Path(name.replace(chr(92), "/")).name[:200]
+                if self.action == "batch":
+                    edit = self.batch[index]
+                    edit["label"] = self.label
+                    target = self.folder / edit["file"]
         elif kind == "docx" and index == 0 and name.lower().endswith(".docx"):
             target = self.folder / "source.docx"
         elif kind == "xlsx" and name.lower().endswith(".xlsx"):
@@ -101,3 +106,37 @@ class Upload:
             self.next_file += 1
             self.offset = 0
             self.current = None
+
+
+def parse_edits(rows, total):
+    """Expand deletion lists, retaining the original upload order for other rows."""
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
+        raise ValueError("Укажите от 1 до 100 действий.")
+    edits, files = [], []
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or row.get("action") not in ("replace", "insert", "delete"):
+            raise ValueError(f"Действие {index}. Выберите способ правки.")
+        action = row["action"]
+        insertion = row.get("insertion", "auto") if action == "insert" else "auto"
+        pages = row.get("pages")
+        if insertion not in ("auto", "continue", "new") or not isinstance(pages, str):
+            raise ValueError(f"Действие {index}. Проверьте параметры.")
+        for part in pages.split(","):
+            match = re.fullmatch(r"([1-9]\d{0,5})(?:\s*[-–—]\s*([1-9]\d{0,5}))?", part.strip())
+            if not match or (action != "delete" and "," in pages) or (action == "insert" and match[2]):
+                raise ValueError(f"Действие {index}. Укажите один лист для вставки, диапазон для замены или список для удаления.")
+            first, last = int(match[1]), int(match[2] or match[1])
+            if not first <= last <= total:
+                raise ValueError(f"Действие {index}. Укажите страницы от 1 до {total} в порядке возрастания.")
+            edit = dict(index=index, first=first, last=last, action=action, insertion=insertion, label="")
+            if action != "delete":
+                edit["file"] = f"replacement-{len(files)}.pdf"
+                files.append(edit)
+            edits.append(edit)
+    edits.sort(key=lambda e: e["first"])
+    for prev, cur in zip(edits, edits[1:]):
+        if cur["first"] <= prev["last"]:
+            raise ValueError(f"Страница {cur['first']} указана дважды. Проверьте действия {prev['index']} и {cur['index']}.")
+    if sum(e["last"] - e["first"] + 1 for e in edits if e["action"] == "delete") == total:
+        raise ValueError("Оставьте хотя бы одну страницу КАЦ.")
+    return edits, files

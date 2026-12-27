@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 from email.header import decode_header, make_header
 
 from flask import Flask, Response, jsonify, request, send_file, send_from_directory, session
-from uploads import Upload, upload_path
+from uploads import Upload, upload_path, parse_edits
 
 ROOT = Path(__file__).resolve().parent
 UI = ROOT / "static" / "ui"
@@ -201,7 +201,7 @@ def create_kac_app():
                         error=status.get("error"),
                         details={"sections": status.get("sections")} if status.get("sections") else None)
 
-    def edit_job(key, action, pages, label, insertion):
+    def edit_job(key, action, pages, label, insertion, edits):
         folder = root / key
         with lock:
             jobs[key].update(status="processing", stage="editing", progress=0.5)
@@ -213,7 +213,7 @@ def create_kac_app():
             else:
                 from assemble import edit_pdf
                 warnings = []
-                count, removed, added = edit_pdf(folder, action, pages, label=label, notices=warnings, insertion=insertion)
+                count, removed, added = edit_pdf(folder, action, pages, label=label, notices=warnings, insertion=insertion, edits=edits)
                 status = dict(status="done", stage="done", progress=1, pages=count,
                               warnings=warnings, removed=removed, added=added, has_xlsx=False)
         except ValueError as error:
@@ -227,6 +227,8 @@ def create_kac_app():
                 info = dict(jobs[key])
             audit_event("build", info.get("audit_user"), app.logger, user_name=info.get("audit_name"),
                         status=status["status"], pages=status.get("pages"), details={"action": action})
+            for part in folder.glob("replacement-*.pdf"):
+                part.unlink(missing_ok=True)
             for name in ("book.docx", "book.pdf", "replacement.pdf"):
                 (folder / name).unlink(missing_ok=True)
 
@@ -318,7 +320,7 @@ def create_kac_app():
         pages = data.get("pages", "")
         revision = data.get("revision")
         owner = session.setdefault("owner", secrets.token_hex(16))
-        if action not in ("assemble", "replace", "delete", "insert", "inspect"):
+        if action not in ("assemble", "replace", "delete", "insert", "inspect", "batch"):
             return jsonify(error="Выберите способ правки PDF."), 400
         if revision is not None and (not isinstance(revision, str) or not re.fullmatch("[a-f0-9]{32}", revision)
                                      or action in ("assemble", "inspect")):
@@ -326,6 +328,9 @@ def create_kac_app():
         if action in ("assemble", "inspect"):
             if not count or (action == "inspect" and count != 1):
                 return jsonify(error="Выберите документы КАЦ."), 400
+        elif action == "batch":
+            if not revision:
+                return jsonify(error="Загрузите исходную книгу для проверки."), 400
         else:
             if count != int(revision is None) + int(action != "delete"):
                 return jsonify(error="Для вставки или замены выберите новый PDF. Для удаления достаточно КАЦ."), 400
@@ -338,10 +343,20 @@ def create_kac_app():
                 if (not source_job or not source_job.get("inspected") or source_job["owner"] != owner
                         or not (root / revision / "result.pdf").is_file()):
                     return jsonify(error="Срок хранения истёк. Загрузите КАЦ ещё раз."), 404
+            edits, files = None, []
+            if action == "batch":
+                try:
+                    edits, files = parse_edits(data.get("edits"), source_job["pages"])
+                except ValueError as exc:
+                    return jsonify(error=str(exc)), 400
+                if count != len(files):
+                    return jsonify(error="Для каждой вставки и замены нужен отдельный PDF."), 400
             folder = root / key
             folder.mkdir()
             uploads[key] = Upload(folder, owner, count, action=action, pages=pages,
                                   original=data.get("original") is True)
+            uploads[key].edits = edits
+            uploads[key].batch = files
             uploads[key].insertion = insertion
             uploads[key].check_sections = section_numbers
             uploads[key].includes_excel = data.get("workbook") is True
@@ -411,7 +426,7 @@ def create_kac_app():
                 if transfer.action == "assemble":
                     pool.submit(run_job, key, transfer.sections, transfer.original)
                 else:
-                    pool.submit(edit_job, key, transfer.action, transfer.pages, transfer.label, transfer.insertion)
+                    pool.submit(edit_job, key, transfer.action, transfer.pages, transfer.label, transfer.insertion, transfer.edits)
             except RuntimeError:
                 jobs.pop(key)
                 raise

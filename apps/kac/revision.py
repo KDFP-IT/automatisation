@@ -270,13 +270,13 @@ def compare_candidates(old, new):
     return 'changed',f'В книге «{before}», в новом PDF «{after}».'
 
 
-def duplicate_pages(path, mapping, first, last):
+def duplicate_pages(path, mapping, incoming_path):
     if not mapping:
         return
     from functools import lru_cache
     from collections import defaultdict
     matches = defaultdict(list)
-    with pdfium.PdfDocument(path.with_name('replacement.pdf')) as doc, pdfium.PdfDocument(path) as book:
+    with pdfium.PdfDocument(incoming_path) as doc, pdfium.PdfDocument(path) as book:
         incoming = []
         for i in range(len(doc)):
             with closing(doc[i]) as page:
@@ -284,8 +284,6 @@ def duplicate_pages(path, mapping, first, last):
         # Never retain scan data across requests.
         read = lru_cache(maxsize=6)(read_candidate)
         for i,(section,name) in sorted(mapping.items()):
-            if first<=i<=last:
-                continue
             with closing(book[i-1]) as page:
                 sample = page_sample(page)
             for j,other in enumerate(incoming,1):
@@ -400,9 +398,9 @@ def numeral_font(doc):
     return None
 
 
-def plan_revision(path, book, writer, first, last, added, label, notices, expected, links, outline, insertion):
-    mapping = offers(path, book)
-    offset = added - (last - first + 1)
+def incoming_offer(mapping, edit):
+    first, last, added = edit["start"], edit["last"], edit["added"]
+    insertion, label = edit["insertion"], edit["label"]
     selected = {mapping.get(n) for n in range(first, last + 1)}
     old = mapping.get(first) if len(selected) == 1 else None
     if first > last:
@@ -419,14 +417,30 @@ def plan_revision(path, book, writer, first, last, added, label, notices, expect
             raise ValueError("Выберите лист существующего КП, которое нужно продолжить.")
     elif added and len(selected)>1 and any(selected):
         raise ValueError("Для замены выберите листы одного КП.")
-    new = {}
-    for i, info in mapping.items():
-        if not first <= i <= last:
-            new[i if i < first else i + offset] = info
     if old:
         whole = insertion == "new" if first > last else mapping.get(first-1) != old and mapping.get(last+1) != old
-        for i in range(first, first + added):
-            new[i] = (old[0], label if label and whole else old[1])
+        return old[0], label if label and whole else old[1]
+
+
+def plan_revision(path, book, writer, edits, positions, notices, expected, links, outline):
+    mapping = offers(path, book)
+    changed = {i for edit in edits for i in range(edit["start"], edit["last"] + 1)}
+    retained = {i: info for i, info in mapping.items() if i not in changed}
+    new = {positions[i]: info for i, info in retained.items()}
+    for edit in edits:
+        if not edit["added"]:
+            continue
+        try:
+            info = incoming_offer(mapping, edit)
+        except ValueError as exc:
+            raise ValueError(f"Действие {edit['index']}. {exc}") from exc
+        for n in range(edit["dest"], edit["dest"] + edit["added"]):
+            if info:
+                new[n] = info
+            else:
+                for key in ("/KacSection", "/KacOffer"):
+                    writer.pages[n-1].pop(key, None)
+    new = dict(sorted(new.items()))
     for n, (section, name) in new.items():
         page = writer.pages[n - 1]
         page[NameObject("/KacSection")] = TextStringObject(section)
@@ -434,11 +448,19 @@ def plan_revision(path, book, writer, first, last, added, label, notices, expect
     outline.update(expected=new, targets=rebuild_outline(writer, new))
     if notices is None:
         notices = []
-    if added:
-        notices.extend(duplicate_pages(path,mapping,first,last))
     notices.extend(order_warnings(new))
-    if not added and old and not any(item[0] == old[0] for item in new.values()):
-        notices.append(f"В разделе №{old[0]} больше нет КП. Проверьте заголовок раздела.")
+    for section in sorted({v[0] for v in mapping.values()} - {v[0] for v in new.values()}):
+        notices.append(f"В разделе №{section} больше нет КП. Проверьте заголовок раздела.")
+    toc = list(contents(path, book))
+    for i, target, _, _ in toc:
+        if i in changed:
+            raise ValueError("В выбранном диапазоне само содержание. Измените его в исходном Word и пересоберите книгу.")
+        if target not in positions:
+            raise ValueError(f"Лист {target} — начало раздела в содержании. Сохраните заголовок или пересоберите структуру в Word.")
+    for edit in edits:
+        if edit["added"]:
+            prefix = f"Действие {edit['index']}. " if len(edits) > 1 else ""
+            notices.extend(prefix + msg for msg in duplicate_pages(path, retained, path.with_name(edit["file"])))
     numbers = footer_numbers(path, 1)
     if len(numbers) < 2:
         notices.append("Не найдена сквозная нумерация. Для автоматического пересчёта используйте PDF из сборки КАЦ.")
@@ -449,37 +471,34 @@ def plan_revision(path, book, writer, first, last, added, label, notices, expect
     delta = offsets.pop()
     start = min(numbers)
     changes = {}
-    toc = list(contents(path, book))
     if not toc:
         notices.append("В PDF не найдено содержание со ссылками. Проверьте содержание вручную.")
     for i,target,value,rect in toc:
-        if first <= i <= last:
-            raise ValueError("В выбранном диапазоне само содержание. Измените его в исходном Word и пересоберите книгу.")
-        if first+added <= target <= last:
-            raise ValueError(f"Лист {target} — начало раздела в содержании. Сохраните заголовок или пересоберите структуру в Word.")
-        source = i + (offset if i > last else 0)
-        dest = target + (offset if target > last else 0)
+        source, dest = positions[i], positions[target]
         number = dest + delta
         links.append((source,dest,number))
         if number != value:
             changes.setdefault(source, []).append((value,number,rect))
     for i in range(start,len(book.pages)+1):
-        if first <= i <= last:
+        if i in changed:
             continue
-        dest = i + (offset if i > last else 0)
+        dest = positions[i]
         if i not in numbers:
             notices.append(f"Лист {dest}. Не найден номер в исходном колонтитуле.")
             continue
         expected[dest] = dest + delta
         if dest != i:
             changes.setdefault(dest, []).append((i+delta,dest+delta,None))
-    if added and first >= start:
+    for edit in edits:
+        if not edit["added"] or edit["start"] < start:
+            continue
+        first = edit["start"]
         sample = numbers[min(numbers,key=lambda i:abs(first-i))]
-        source = path.with_name("replacement.pdf")
+        source = path.with_name(edit["file"])
         existing = footer_numbers(source, 1)
-        for n in range(first,first+added):
+        for n in range(edit["dest"], edit["dest"] + edit["added"]):
             expected[n] = n+delta
-            previous = existing.get(n-first+1)
+            previous = existing.get(n-edit["dest"]+1)
             if previous and abs(previous[1][1]-sample[1][1]) < 2 and abs(previous[1][0]-sample[1][0]) < 12 and abs(previous[2]-sample[2]) < 1:
                 if previous[0] != n+delta:
                     changes[n] = [(previous[0],n+delta,None)]
