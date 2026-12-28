@@ -1,5 +1,6 @@
 """Export a prepared DOCX with the Linux LibreOffice UNO runtime."""
 from pathlib import Path
+import os
 import subprocess
 import sys
 import time
@@ -15,30 +16,12 @@ def prop(name, value):
     return result
 
 
-def spreadsheet_title(sheet, area):
-    width = area.EndColumn - area.StartColumn + 1
-    for row in range(area.StartRow, min(area.EndRow + 1, area.StartRow + 10)):
-        for column in range(area.StartColumn, min(area.EndColumn + 1, area.StartColumn + 32)):
-            cell = sheet.getCellByPosition(column, row)
-            label = " ".join(cell.String.split())
-            if not label or len(label) > 200:
-                continue
-            merge = sheet.createCursorByRange(cell)
-            merge.collapseToMergedArea()
-            span = merge.getRangeAddress()
-            if span.EndColumn - span.StartColumn + 1 >= max(3, width // 2):
-                return label
-    return ""
-
-
 def export_spreadsheet(document, pdf, prepared, work):
     styles = document.getStyleFamilies().getByName("PageStyles")
-    title = None
     for sheet in document.getSheets():
         if not sheet.IsVisible:
             continue
         style = styles.getByName(sheet.PageStyle)
-        style.FooterIsOn = False
         style.TopMargin = 1500
         style.LeftMargin = 1000
         style.RightMargin = 1500
@@ -54,8 +37,6 @@ def export_spreadsheet(document, pdf, prepared, work):
             used.gotoEndOfUsedArea(True)
             ranges = (used.getRangeAddress(),)
         for area in ranges:
-            if title is None:
-                title = spreadsheet_title(sheet, area)
             header_end = sheet.getTitleRows().EndRow if sheet.getPrintTitleRows() else 13
             start = max(area.StartRow, header_end + 1)
             if start > area.EndRow:
@@ -69,7 +50,6 @@ def export_spreadsheet(document, pdf, prepared, work):
                     # Persist fixed heights so Excel does not recalculate them on open.
                     row.OptimalHeight = False
                     row.Height = height
-    (work / "summary-title.txt").write_text(title or "", encoding="utf-8")
     document.storeToURL(pdf.as_uri(), (prop("FilterName", "calc_pdf_Export"),))
     if prepared is not None:
         document.storeToURL(prepared.as_uri(), (prop("FilterName", "Calc MS Excel 2007 XML"),))
@@ -109,6 +89,23 @@ def export(source, pdf, work, prepared=None, *, original=False):
         if document is None:
             raise RuntimeError("LibreOffice could not open the source document")
         if source.suffix.lower() == ".xlsx":
+            caption = (work / "footer.txt").read_text(encoding="utf8")
+            styles = document.getStyleFamilies().getByName("PageStyles")
+            for sheet in document.getSheets():
+                if not sheet.IsVisible:
+                    continue
+                style = styles.getByName(sheet.PageStyle)
+                style.FooterIsOn = True
+                for name in ("RightPageFooterContent", "LeftPageFooterContent"):
+                    content = getattr(style, name)
+                    if not original:
+                        content.RightText.String = ""
+                    text = content.CenterText
+                    text.String = caption
+                    cursor = text.createTextCursor()
+                    cursor.gotoEnd(True)
+                    cursor.CharHeight = 10.0
+                    setattr(style, name, content)
             if original:
                 document.storeToURL(pdf.as_uri(), (prop("FilterName", "calc_pdf_Export"),))
             else:
@@ -135,7 +132,8 @@ def export(source, pdf, work, prepared=None, *, original=False):
                 prop("UseTaggedPDF", True),
             ))),
         ))
-        document.store()
+        if os.getenv("KAC_PDF_ONLY") != "1":
+            document.store()
     finally:
         try:
             if document is not None:

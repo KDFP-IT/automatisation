@@ -23,6 +23,31 @@ const plan = computed(() => edits.value.map(row => ({
   pages: row.range.trim().replace(/\s*[-–—]\s*/g, '-'),
   file: row.action === 'delete' ? undefined : row.file
 })))
+const sheetFile = computed(() => editing.value ? edits.value.find(row => row.summary)?.file : xlsxFile.value)
+const caption = ref('')
+const manualCaption = ref(false)
+const captionHint = ref('')
+watch(sheetFile, async (file, previous, onCleanup) => {
+  caption.value = ''
+  manualCaption.value = false
+  captionHint.value = ''
+  if (!file) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  const body = new FormData()
+  body.append('file', file)
+  captionHint.value = 'Читаю нижний колонтитул Excel…'
+  try {
+    const response = await fetch('/kac/api/sheet-caption', { method: 'POST', body, signal: controller.signal })
+    const data = await response.json()
+    if (!response.ok || !data.title) throw new Error()
+    if (controller.signal.aborted) return
+    if (!manualCaption.value) caption.value = data.title
+    captionHint.value = data.fallback ? 'В Excel нет названия. Подставлена стандартная подпись.' : 'Из нижнего колонтитула Excel'
+  } catch {
+    if (!controller.signal.aborted) captionHint.value = 'Предпросмотр недоступен. Название будет проверено при сборке.'
+  }
+})
 const operations = [
   { id: 'replace', label: 'Заменить', icon: 'i-lucide-replace' },
   { id: 'insert', label: 'Добавить', icon: 'i-lucide-file-plus-2' },
@@ -135,7 +160,7 @@ const phase = ref('form')
 const result = ref()
 
 const toast = useToast()
-const { progress, stage, job, run, earlyWarnings } = useKacJob()
+const { active, stopping, stop, pending, progress, stage, job, run, earlyWarnings } = useKacJob()
 const fileErrors = ref([])
 const checking = ref(false)
 const inputs = computed(() => {
@@ -161,9 +186,26 @@ watch(inputs, async (files, previous, onCleanup) => {
   checking.value = false
 }, { flush: 'sync' })
 
-const radius = 52
-const circumference = 2 * Math.PI * radius
-const dashoffset = computed(() => circumference * (1 - progress.value / 100))
+const started = ref(0)
+const now = ref(Date.now())
+watch(phase, (value, _, cleanup) => {
+  if (value !== 'progress') return
+  now.value = Date.now()
+  const timer = setInterval(() => { now.value = Date.now() }, 1000)
+  cleanup(() => clearInterval(timer))
+})
+const elapsed = computed(() => {
+  const secs = Math.max(0, Math.floor((now.value - started.value) / 1000))
+  return Math.floor(secs / 60) + ' мин ' + String(secs % 60).padStart(2, '0') + ' с'
+})
+const steps = computed(() => editing.value
+  ? ['Загрузка', 'Изменения', 'Сборка PDF', 'Проверка']
+  : ['Загрузка', 'Проверка', 'Подготовка', 'Сборка книги', 'Содержание', 'Контроль'])
+const step = computed(() => {
+  const stages = editing.value ? { editing: 1, writing: 2, checking: 3 }
+    : { preparing: 1, preflight: 1, spreadsheet: 2, rendering: 2, writing: 3, exporting: 4, checking: 5 }
+  return stages[stage.value] ?? 0
+})
 
 const sourceDocx = computed(() => docxFile.value)
 const hasSelection = computed(() => Boolean(analysis.value.totals.pdfs))
@@ -175,6 +217,9 @@ const ignoredTotal = computed(() => (
 ))
 
 const stageLabel = computed(() => {
+  if (stopping.value) return 'Останавливаю обработку…'
+  if (stage.value === 'writing') return editing.value ? 'Обновляю страницы и нумерацию' : 'Размещаю листы в книге'
+  if (stage.value === 'checking') return 'Проверяю страницы и закладки'
   if (stage.value === 'preparing' || stage.value === 'preflight') return 'Проверяю Word, Excel и все PDF перед сборкой'
   if (stage.value === 'spreadsheet') return 'Проверяю печать сводной таблицы'
   if (stage.value === 'upload') return 'Загружаю файлы'
@@ -183,9 +228,7 @@ const stageLabel = computed(() => {
   if (stage.value === 'editing') return 'Сверяю КП и обновляю страницы PDF'
   if (stage.value === 'exporting') return 'Собираю PDF и оглавление'
   if (stage.value === 'rendering') {
-    const done = job.value?.sections_done ?? 0
-    const total = job.value?.sections_total ?? analysis.value.totals.sections
-    return total ? `Обрабатываю разделы: ${done} из ${total}` : 'Обрабатываю разделы'
+    return job.value?.section ? 'Готовлю КП · раздел ' + job.value.section : 'Подготавливаю предложения'
   }
   return 'Собираю комплект'
 })
@@ -373,14 +416,18 @@ function notifyDone() {
 async function submit() {
   if (inspecting.value || problems.value.length) return
   error.value = ''
+  started.value = Date.now()
   phase.value = 'progress'
   try {
+    const override = manualCaption.value && sheetFile.value ? caption.value.trim() : ''
     result.value = await run(editing.value ? {
+      start: started.value, caption: override,
       action: 'batch',
       revision: catalog.value.id,
       edits: plan.value
     } : {
       sections: analysis.value.sections.map(node => Number(node.number)),
+      start: started.value, caption: override,
       original: Boolean(xlsxFile.value && original.value),
       docx: sourceDocx.value,
       xlsx: xlsxFile.value,
@@ -402,6 +449,21 @@ function reset() {
 }
 
 onMounted(async () => {
+  const saved = pending()
+  if (saved?.id) {
+    started.value = saved.start || Date.now()
+    editing.value = saved.editing
+    phase.value = 'progress'
+    try {
+      result.value = await run({ resume: saved, start: started.value, action: saved.editing ? 'batch' : 'assemble' })
+      phase.value = 'done'
+      notifyDone()
+    } catch (problem) {
+      phase.value = 'form'
+      error.value = problem.message
+      if (problem.status === 404) sessionStorage.removeItem('kac.pending.v1')
+    }
+  }
   try {
     const health = await loadHealth()
     available.value = health.available
@@ -489,6 +551,13 @@ onMounted(async () => {
                   'Проверьте место вставки в предпросмотре. Обычно таблица идёт перед разделами с КП.' }}</p>
                 <UCheckbox v-model="row.original" label="Сохранить оформление Excel"
                   :description="row.original ? 'Останутся поля, масштаб и разбиение из Excel. Оставьте место справа внизу под номер страницы.' : 'Автооформление для альбомного А3. Нумерация продолжится по порядку книги.'" />
+              <div v-if="row.file" class="mt-4 grid gap-2 text-sm">
+                <label class="grid gap-1">Название проекта внизу каждого листа
+                  <UInput v-model="caption" :disabled="!manualCaption" maxlength="255" class="w-full" />
+                </label>
+                <span class="text-muted">{{ manualCaption ? 'Оставьте поле пустым для автоматической подписи.' : captionHint }}</span>
+                <UCheckbox v-model="manualCaption" label="Изменить название" />
+              </div>
               </div>
               <div class="grid gap-3 sm:grid-cols-2">
                 <label class="grid gap-2 text-sm">{{ row.action === 'insert' ? 'После какой страницы' : row.action === 'delete' ? 'Страницы и диапазоны через запятую' : 'Страница или диапазон' }}
@@ -618,6 +687,13 @@ onMounted(async () => {
               <UCheckbox v-if="xlsxFile" v-model="original" class="mt-4"
                 label="Сохранить оформление Excel"
                 :description="original ? 'Сохраняются поля и настройки печати Excel. Номера страниц ставятся по порядку КАЦ. Оставьте место справа внизу. Отдельная копия XLSX не создаётся.' : 'Автооформление для альбомного A3. Подготовленный XLSX можно будет скачать.'" />
+              <div v-if="xlsxFile" class="mt-4 grid gap-2 text-sm">
+                <label class="grid gap-1">Название проекта внизу каждого листа
+                  <UInput v-model="caption" :disabled="!manualCaption" maxlength="255" class="w-full" />
+                </label>
+                <span class="text-muted">{{ manualCaption ? 'Оставьте поле пустым для автоматической подписи.' : captionHint }}</span>
+                <UCheckbox v-model="manualCaption" label="Изменить название" />
+              </div>
             </section>
 
             <section class="border-t border-default pt-7 lg:col-span-2">
@@ -767,25 +843,51 @@ onMounted(async () => {
       </template>
 
       <section v-else-if="phase === 'progress'" class="mt-6 rounded-xl border border-default bg-default px-6 py-10 text-center">
-        <div class="relative mx-auto size-36">
-          <svg viewBox="0 0 120 120" class="size-36 -rotate-90" aria-hidden="true">
-            <circle cx="60" cy="60" :r="radius" fill="none" stroke="var(--ui-border)" stroke-width="8" />
-            <circle
-              cx="60"
-              cy="60"
-              :r="radius"
-              fill="none"
-              stroke="var(--ui-primary)"
-              stroke-width="8"
-              stroke-linecap="round"
-              :stroke-dasharray="circumference"
-              :stroke-dashoffset="dashoffset"
-              class="transition-[stroke-dashoffset] duration-300 ease-out"
-            />
-          </svg>
-          <span class="absolute inset-0 flex items-center justify-center text-2xl font-semibold text-highlighted">{{ progress }}%</span>
+        <div class="mx-auto max-w-3xl text-left">
+          <div class="flex items-center gap-6">
+            <svg class="kac-book" viewBox="0 0 112 80" fill="none" aria-hidden="true">
+              <path fill="#9d3906" d="M2 16Q2 11 7 11H105Q110 11 110 16V67Q110 72 105 72H66Q56 78 46 72H7Q2 72 2 67Z"/>
+              <g stroke-linejoin="round" stroke-width="2">
+                <path fill="#f3d9bd" stroke="#f3d9bd" d="M8 13H104V66H70Q61 66 56 70Q51 66 42 66H8Z"/>
+                <path fill="#fffaf4" stroke="#c86425" d="M10 6H40Q50 6 56 11Q62 6 72 6H102V62H72Q62 62 56 67Q50 62 40 62H10Z"/>
+                <path stroke="#e1ba95" d="M56 12V66"/>
+              </g>
+              <g stroke-linecap="round">
+                <path stroke="#bd4709" stroke-width="4" d="M20 19H37M66 19H83"/>
+                <path stroke="#bca48c" stroke-width="2" d="M20 30H46M20 37H46M20 44H46M20 51H36"/>
+                <path stroke="#e2d3c3" stroke-width="2" d="M66 30H92M66 37H92M66 44H92M66 51H82"/>
+                <path class="kac-writing" stroke="#a74917" stroke-width="2" pathLength="100" d="M66 30H92M66 37H92M66 44H92M66 51H82" />
+              </g>
+            </svg>
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center justify-between gap-3 text-sm text-muted">
+                <span>{{ editing ? 'Редактирование КАЦ' : 'Сборка КАЦ' }}</span>
+                <span class="tabular-nums">Прошло {{ elapsed }}</span>
+              </div>
+              <div class="mt-2 flex items-center justify-between gap-3 text-xl font-semibold text-highlighted">
+                <span role="status">{{ stageLabel }}</span><span class="text-primary">{{ progress }}%</span>
+              </div>
+              <div class="mt-3 h-2 overflow-hidden rounded-full bg-muted">
+                <div class="h-full rounded-full bg-primary transition-all duration-500" :style="{ width: progress + '%' }" />
+              </div>
+            </div>
+          </div>
+          <ol class="mt-6 grid grid-cols-2 gap-3 sm:flex sm:justify-between">
+            <li v-for="(label, index) in steps" :key="label" class="flex items-center gap-1.5 text-sm"
+              :class="index === step ? 'font-semibold text-primary' : index < step ? 'text-green-700' : 'text-muted'">
+              <UIcon :name="index < step ? 'i-lucide-circle-check' : index === step ? 'i-lucide-loader-circle' : 'i-lucide-circle'" :class="{ 'animate-spin': index === step }" />
+              {{ label }}
+            </li>
+          </ol>
+          <div class="mt-6 flex items-center justify-between gap-4 border-t border-default pt-4 text-sm">
+            <div class="min-w-0">
+              <p v-if="job?.offers_total">Готово КП {{ job.offers_done }} из {{ job.offers_total }} · Разделов {{ job.sections_done }} из {{ job.sections_total }}<span v-if="job.cached"> · Из кэша {{ job.cached }} КП</span></p>
+              <p v-if="stage === 'rendering' && job?.offer" class="truncate text-muted" :title="job.offer">Готово · {{ job.offer }}</p>
+              <p v-else class="text-muted">{{ active ? 'После обновления вкладки прогресс восстановится.' : 'Не закрывайте вкладку до окончания загрузки.' }}</p>
+            </div>
+            <UButton v-if="active" type="button" color="neutral" variant="outline" icon="i-lucide-square" :disabled="stopping" @click="stop">Остановить</UButton>
+          </div>
         </div>
-        <p class="mt-5 font-medium text-highlighted" role="status">{{ stageLabel }}</p>
         <UAlert v-for="group in visibleGroups" :key="group.key" class="mx-auto mt-4 max-w-2xl text-left" role="status"
           :color="group.color" variant="subtle" :icon="group.icon" :title="group.title + ' · ' + group.items.length">
           <template #description>
@@ -795,7 +897,6 @@ onMounted(async () => {
             </ul>
           </template>
         </UAlert>
-        <p class="mt-1 text-sm text-muted">Идёт обработка на сервере. Оставьте вкладку открытой.</p>
       </section>
 
       <section v-else class="mt-6 rounded-xl border border-default bg-default p-6">
@@ -909,3 +1010,16 @@ onMounted(async () => {
       </UModal>
     </main>
 </template>
+
+<style scoped>
+.kac-book { flex: none; width: clamp(72px, 10vw, 112px); height: auto }
+@media (prefers-reduced-motion: no-preference) {
+  .kac-writing { stroke-dasharray: 100; animation: kac-write 3s ease-in-out infinite }
+}
+@keyframes kac-write {
+  0% { stroke-dashoffset: 100; opacity: 0 }
+  10% { opacity: 1 }
+  70%, 82% { stroke-dashoffset: 0; opacity: 1 }
+  100% { stroke-dashoffset: 0; opacity: 0 }
+}
+</style>

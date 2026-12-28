@@ -1,6 +1,7 @@
 """Accept a Word template and a tree of offers from the KAC portal tool."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import offer_cache
 import csv
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import shutil
 import subprocess
 import sys
@@ -74,6 +76,7 @@ def create_kac_app():
     configured_template = os.getenv("KAC_TEMPLATE_DOCX")
     template = Path(configured_template).resolve() if configured_template else None
     root = Path(os.getenv("PDF_WEB_DATA_DIR", str(ROOT / "data"))).resolve() / "kac-jobs"
+    cache = root.parent / "kac-offer-cache"
     jobs = {}
     uploads = {}
     lock = Lock()
@@ -83,6 +86,7 @@ def create_kac_app():
 
     def janitor():
         while not stop.wait(60):
+            offer_cache.prune(cache)
             with lock:
                 for folder in root.iterdir():
                     job = jobs.get(folder.name)
@@ -100,6 +104,30 @@ def create_kac_app():
         root.mkdir(parents=True, exist_ok=True)
         Thread(target=janitor, daemon=True, name="kac-cleanup").start()
 
+    processes = {}
+
+    def terminate(process):
+        if process.poll() is None:
+            try:
+                if os.name == "posix":
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except ProcessLookupError:
+                pass
+
+    @app.post("/api/jobs/<key>/stop")
+    def cancel_job(key):
+        with lock:
+            job = jobs.get(key)
+            if not job or job["owner"] != session.get("owner"):
+                return jsonify(error="Задание недоступно."), 404
+            if job["status"] in ("queued", "processing"):
+                job["cancelled"] = True
+                if key in processes:
+                    terminate(processes[key])
+            return jsonify(ok=True)
+
     def run_job(key, sections, original=False):
         folder = root / key
         covered = len(sections)
@@ -107,12 +135,17 @@ def create_kac_app():
             jobs[key].update(status="processing", stage="preparing", progress=0.1,
                              sections_done=0, sections_total=covered)
         try:
+            if jobs[key].get("cancelled"):
+                raise ValueError("Сборка остановлена.")
             worker = ROOT / "assemble.py"
             result = folder / "result"
             offers = folder / "offers"
             if len(sections) == 1:
                 offers /= next(iter(sections.values()))
             workbook = folder / "summary.xlsx"
+            count = sum(1 for path in offers.rglob("*") if path.suffix.lower() == ".pdf")
+            with lock:
+                jobs[key].update(offers_total=count, offers_done=0, cached=0, offer_pages=0)
             workbook_args = ["--xlsx", str(workbook)] if workbook.is_file() else []
             if workbook_args and original:
                 workbook_args.append("--original-xlsx")
@@ -121,15 +154,21 @@ def create_kac_app():
                  "-o", str(result), "--yes", *workbook_args],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 encoding="utf-8", errors="replace",
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                env={**os.environ, "PYTHONIOENCODING": "utf-8", "KAC_PDF_ONLY": "1",
+                     "KAC_CACHE": str(cache / jobs[key]["owner"])},
+                start_new_session=os.name == "posix",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            with lock:
+                processes[key] = process
+                if jobs[key].get("cancelled"):
+                    terminate(process)
             tail = deque(maxlen=40)
             expired = []
 
             def stop():
                 expired.append(True)
-                process.kill()
+                terminate(process)
 
             watchdog = Timer(900, stop)
             watchdog.start()
@@ -141,6 +180,17 @@ def create_kac_app():
                     if line in {"KAC:preflight", "KAC:spreadsheet", "KAC:rendering"}:
                         with lock:
                             jobs[key].update(stage=line.split(":")[1])
+                    elif line.startswith("KAC:item "):
+                        n, total, section, label, hit, pages = json.loads(line[9:])
+                        current = jobs[key]
+                        hits = current["cached"] + int(hit)
+                        rendered = current["offer_pages"] + pages
+                        with lock:
+                            jobs[key].update(offers_done=n, offers_total=total, section=section,
+                                             cached=hits, offer_pages=rendered, offer=label, progress=.25 + .4*n/total)
+                    elif line in {"KAC:writing", "KAC:checking"}:
+                        with lock:
+                            jobs[key].update(stage=line[4:], progress=.7 if line.endswith("writing") else .96)
                     elif line.startswith(("KAC:notice ", "KAC:remark ")):
                         with lock:
                             category = "remarks" if line.startswith("KAC:remark ") else "warnings"
@@ -150,14 +200,18 @@ def create_kac_app():
                             job = jobs[key]
                             done = job.get("sections_done", 0) + 1
                             job.update(sections_done=done, stage="rendering",
-                                       progress=round(0.15 + 0.75 * done / max(covered, 1), 3))
+                                       progress=job["progress"])
                     elif "Обновление оглавления" in line:
                         with lock:
-                            jobs[key].update(stage="exporting", progress=0.92)
+                            jobs[key].update(stage="exporting", progress=0.82)
             finally:
                 watchdog.cancel()
+                with lock:
+                    processes.pop(key, None)
                 process.stdout.close()
                 code = process.wait()
+            if jobs[key].get("cancelled"):
+                raise ValueError("Сборка остановлена.")
             if expired:
                 raise subprocess.TimeoutExpired("assemble.py", 900)
             if code:
@@ -193,9 +247,12 @@ def create_kac_app():
                 (folder / "summary.xlsx").unlink(missing_ok=True)
             except OSError:
                 app.logger.exception("Could not remove KAC source")
+            offer_cache.prune(cache)
             for name in ("offers", "result"):
                 shutil.rmtree(folder / name, ignore_errors=True)
             with lock:
+                if jobs[key].get("cancelled"):
+                    status = dict(status="error", error="Обработка остановлена.")
                 jobs[key].update(status, finished=time.time())
                 info = dict(jobs[key])
             audit_event("build", info.get("audit_user"), app.logger,
@@ -208,8 +265,10 @@ def create_kac_app():
     def edit_job(key, action, pages, label, insertion, edits):
         folder = root / key
         with lock:
-            jobs[key].update(status="processing", stage="editing", progress=0.5)
+            jobs[key].update(status="processing", stage="editing", progress=0.2)
         try:
+            if jobs[key].get("cancelled"):
+                raise ValueError("Изменения отменены.")
             if action == "inspect":
                 from revision import inspect_book
                 status = dict(status="done", stage="done", progress=1, inspected=True, **inspect_book(folder))
@@ -218,7 +277,12 @@ def create_kac_app():
                 from assemble import edit_pdf
                 from revision import split_notices
                 warnings = []
-                count, removed, added = edit_pdf(folder, action, pages, label=label, notices=warnings, insertion=insertion, edits=edits)
+                def report(stage, progress):
+                    with lock:
+                        if jobs[key].get("cancelled"):
+                            raise ValueError("Изменения отменены.")
+                        jobs[key].update(stage=stage, progress=progress)
+                count, removed, added = edit_pdf(folder, action, pages, label=label, notices=warnings, insertion=insertion, edits=edits, report=report)
                 status = dict(status="done", stage="done", progress=1, pages=count,
                               removed=removed, added=added, has_xlsx=False, **split_notices(warnings))
         except ValueError as error:
@@ -228,6 +292,8 @@ def create_kac_app():
             status = dict(status="error", error="Не удалось сохранить PDF. Проверьте, что файлы открываются и доступны для изменения.")
         finally:
             with lock:
+                if jobs[key].get("cancelled"):
+                    status = dict(status="error", error="Обработка остановлена.")
                 jobs[key].update(status, finished=time.time())
                 info = dict(jobs[key])
             audit_event("build", info.get("audit_user"), app.logger, user_name=info.get("audit_name"),
@@ -266,7 +332,7 @@ def create_kac_app():
     def forward_to_worker():
         if not upstream or not upstream.hostname:
             return None
-        if not re.fullmatch(r"/api/(?:health|jobs(?:/[a-f0-9]{32}(?:/pdf|/xlsx)?)?|uploads(?:/[a-f0-9]{32}/(?:chunk|finish))?)", request.path):
+        if not re.fullmatch(r"/api/(?:health|jobs(?:/[a-f0-9]{32}(?:/pdf|/xlsx|/stop)?)?|uploads(?:/[a-f0-9]{32}/(?:chunk|finish))?)", request.path):
             return None
         connection_type = HTTPSConnection if upstream.scheme == "https" else HTTPConnection
         connection = connection_type(upstream.hostname, upstream.port, timeout=60)
@@ -304,6 +370,15 @@ def create_kac_app():
                      "audit_user": request.headers.get("X-Auth-User", ""),
                      "audit_name": auth_display_name(request.headers.get("X-Auth-Name", "")),
                      "started": time.time()}
+
+    @app.post("/api/sheet-caption")
+    def sheet_caption():
+        from assemble import DEFAULT_CAPTION, sheet_branding, BadZipFile, xml
+        try:
+            title, _ = sheet_branding(request.files["file"].stream, preview=True)
+        except (BadZipFile, KeyError, ValueError, StopIteration, IndexError, xml.XMLSyntaxError):
+            return jsonify(error="Не удалось прочитать колонтитул Excel."), 400
+        return jsonify(title=title or DEFAULT_CAPTION, fallback=not title)
 
     @app.post("/api/uploads")
     def begin_upload():
@@ -360,6 +435,9 @@ def create_kac_app():
                     return jsonify(error="Для каждой вставки и замены нужен отдельный файл."), 400
             folder = root / key
             folder.mkdir()
+            caption = data.get("caption")
+            if isinstance(caption, str) and caption.strip():
+                (folder / "kac-caption.txt").write_text(" ".join(caption.split())[:255], encoding="utf8")
             uploads[key] = Upload(folder, owner, count, action=action, pages=pages,
                                   original=data.get("original") is True)
             uploads[key].edits = edits
@@ -504,7 +582,8 @@ def create_kac_app():
             job = jobs.get(key)
             if job and job["owner"] == session.get("owner"):
                 if kind is None:
-                    return {k: v for k, v in job.items() if k not in {"owner", "finished", "audit_user", "audit_name", "started"}}
+                    data = {k: v for k, v in job.items() if k not in {"owner", "finished", "audit_user", "audit_name", "started"}}
+                    return data
                 if job["status"] == "done" and kind in DOWNLOADS:
                     file, name = DOWNLOADS[kind]
                     if not (root / key / file).is_file():

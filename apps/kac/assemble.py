@@ -1,10 +1,13 @@
 """Assemble commercial offers in a copy of a KAC Word document."""
 
+import offer_cache
 import argparse
 import csv
 import io
 import json
 import math
+import os
+from concurrent.futures import ProcessPoolExecutor
 import re
 import shutil
 import subprocess
@@ -420,8 +423,33 @@ def prepare_layout(document, titles, single):
     return layout
 
 
+def render_cached(offer, folder, digest):
+    if not os.getenv("KAC_CACHE"):
+        return render_offers([offer], folder), False
+    # Change namespace whenever rendering, DPI or rotation policy changes.
+    name = "render-v1-" + digest
+    folder.mkdir(exist_ok=True)
+    data = offer_cache.read(name)
+    if data:
+        with ZipFile(io.BytesIO(data)) as archive:
+            rows = []
+            for index, info in enumerate(archive.infolist(), 1):
+                target = folder / f"{offer.stem}_стр_{index:03d}.jpg"
+                target.write_bytes(archive.read(info))
+                rows.append((offer.name, index, target))
+            return rows, True
+    rows = render_offers([offer], folder)
+    if sum(row[2].stat().st_size for row in rows) <= 64 * 1024**2:
+        buffer = io.BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            for _, index, path in rows:
+                archive.write(path, str(index))
+        offer_cache.save(name, buffer.getvalue())
+    return rows, False
+
+
 def render_offers(offers, png_folder):
-    png_folder.mkdir()
+    png_folder.mkdir(exist_ok=True)
     orientation_reader = shutil.which("tesseract") if sys.platform == "linux" else None
     rows = []
     for offer in offers:
@@ -537,6 +565,21 @@ def trim_offer_margins(image, width, height):
 
 
 def fitted_image(path, extent, extension):
+    if extension != ".jpg" or not os.getenv("KAC_CACHE"):
+        return fit_page(path, extent, extension)
+    # Fit depends on the Word section dimensions as well as the rendered page.
+    name = "fit-v1-{}-{}-{}".format(offer_cache.key(path.read_bytes()),
+                                    int(extent.get("cx")), int(extent.get("cy")))
+    result = offer_cache.read(name)
+    if result is None:
+        result = fit_page(path, extent, extension)
+        offer_cache.save(name, result)
+    return result
+
+
+def fit_page(path, extent, extension):
+    if extension == ".png" and os.getenv("KAC_PDF_ONLY") == "1":
+        return path.read_bytes()
     with Image.open(path) as original:
         landscape_offer = extension == ".jpg" and original.width > original.height * 1.10
         dpi = 350 if extension == ".jpg" else 250
@@ -765,7 +808,7 @@ def write_document(source, target, titles, sections, single, summary_pages=(), s
                     run, section, index, shape_id, offer, page, png,
                     relationships, existing_ids, existing_parts,
                 )
-                output.writestr(image_part, data)
+                output.writestr(image_part, data, compress_type=0)
                 block.append(run)
             if linux:
                 separate_offer_paragraphs(block, page_formats, page_style)
@@ -1031,7 +1074,7 @@ def replace_sheet(writer, target, source):
         annotation.get_object()[NameObject("/P")] = target.indirect_reference
 
 
-def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto", edits=None):
+def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto", edits=None, report=lambda *_: None):
     from contextlib import ExitStack
     from pypdf import PdfReader, PdfWriter
 
@@ -1064,7 +1107,8 @@ def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto",
                 kept.append(n - 1)
             cursor = stop
 
-        for edit in edits:
+        for step, edit in enumerate(edits):
+            report("editing", .25 + .35 * step / len(edits))
             first = edit["first"] + int(edit["action"] == "insert")
             last = edit["last"]
             keep_until(first)
@@ -1092,6 +1136,7 @@ def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto",
         keep_until(total + 1)
         count = total - removed + added
         writer = PdfWriter()
+        report("writing", .62)
         writer.append(book, pages=kept)
         for edit in edits:
             if not edit["added"]:
@@ -1125,6 +1170,7 @@ def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto",
         if expected or links:
             from revision import verify_revision
             verify_revision(output, expected, links)
+        report("checking", .94)
         from revision import verify_outline
         verify_outline(output, **outline)
         if len(PdfReader(output).pages) != count:
@@ -1161,7 +1207,8 @@ def export(docx, pdf, report):
             "/usr/bin/python3", str(Path(__file__).with_name("export-libreoffice.py")),
             str(docx), str(pdf), str(report.parent),
         ], check=True, timeout=300)
-        blacken_word_headings(docx)
+        if os.getenv("KAC_PDF_ONLY") != "1":
+            blacken_word_headings(docx)
         pages = tagged_offer_pages(pdf)
         with pdfium.PdfDocument(pdf) as exported:
             for item in pages:
@@ -1229,11 +1276,15 @@ def repair_calc_footer(page):
     # Calc emits the footer as a separate marked artifact before the table.
     # At small print scales its baseline can fall below the clipping rectangle.
     num = rb"(\d+(?:\.\d+)?)"
-    rect = re.compile(rb"/Artifact\s+BMC\s+Q\s+q\s+" + rb"\s+".join([num] * 4)
+    rect = re.compile(rb"Q\s+q\s+" + rb"\s+".join([num] * 4)
                       + rb"\s+re\s+W\*?\s+n\b")
     for match in rect.finditer(data, 0, 65536):
+        # Calc may put the header and footer inside the same artifact.
+        prefix = data[:match.start()]
+        if prefix.rfind(b"/Artifact") <= prefix.rfind(b"EMC"):
+            continue
         _, bottom, width, height = map(float, match.groups())
-        if not (0 < bottom < 45 and width > float(page.mediabox.width) / 2):
+        if not (0 < bottom < 55 and height < 38 and width > float(page.mediabox.width) / 2):
             continue
         end = data.find(b"EMC", match.end(), match.end() + 65536)
         if end < 0:
@@ -1334,7 +1385,7 @@ def check_pagination(sections, report, warnings):
     return pages
 
 
-def align_summary_tables(pdf, work):
+def align_summary_tables(pdf, work, *, align=True):
     from pypdf import PdfWriter, Transformation
 
     bounds = []
@@ -1354,7 +1405,8 @@ def align_summary_tables(pdf, work):
     with pdf.open("rb") as source, aligned.open("wb") as target:
         writer = PdfWriter(clone_from=source)
         for page, span in zip(writer.pages, bounds, strict=True):
-            if span is None:
+            repair_calc_footer(page)
+            if not align or span is None:
                 continue
             left, right = span
             desired_left = 10 * 72 / 25.4
@@ -1367,16 +1419,93 @@ def align_summary_tables(pdf, work):
     aligned.replace(pdf)
 
 
+DEFAULT_CAPTION = "Сводная таблица результатов конъюнктурного анализа"
+
+
+def sheet_branding(source, *, preview=False):
+    """Read the printed caption and right header graphic of the first visible sheet."""
+    import posixpath
+
+    with ZipFile(source) as book:
+        def part(path):
+            if book.getinfo(path).file_size > 32_000_000:
+                raise ValueError("Слишком большой элемент оформления Excel.")
+            return book.read(path)
+
+        def target(path, rid):
+            folder, name = posixpath.split(path)
+            links = xml.fromstring(part(f"{folder}/_rels/{name}.rels"))
+            link = next(x for x in links if x.get("Id") == rid and x.get("TargetMode") != "External")
+            return posixpath.normpath(posixpath.join(folder, link.get("Target"))).lstrip("/")
+
+        sheet = next(x for x in xml.fromstring(part("xl/workbook.xml")).findall("./{*}sheets/{*}sheet")
+                     if x.get("state", "visible") == "visible")
+        path = target("xl/workbook.xml", sheet.xpath("@*[local-name()='id']")[0])
+        root = xml.fromstring(part(path))
+        footer = root.findtext("./{*}headerFooter/{*}oddFooter") or ""
+        caption = ""
+        for section in re.split(r"&[CLR]", footer.replace("&&", "\x00")):
+            label = re.sub(r'&("[^"]*"|K[\da-fA-F]{6}|\d+|[A-Za-z]|\[[^\]]+\])', "", section)
+            label = " ".join(label.replace("\x00", "&").split())
+            if re.fullmatch(r"(?:страница|стр\.?|лист|page)(?:\s+(?:из|of))?", label, re.I):
+                continue
+            if len(label) > len(caption) and re.search("[а-яА-ЯёЁa-zA-Z]", label):
+                caption = label
+        drawing = root.find("{*}legacyDrawingHF")
+        if preview or drawing is None:
+            return caption, None
+        vml = target(path, drawing.xpath("@*[local-name()='id']")[0])
+        shape = xml.fromstring(part(vml)).find(".//{*}shape[@id='RH']/{*}imagedata")
+        if shape is None:
+            return caption, None
+        return caption, part(target(vml, shape.xpath("@*[local-name()='relid']")[0]))
+
+
+def add_sheet_logo(pdf, logo):
+    from pypdf import PdfReader, PdfWriter, Transformation
+
+    with Image.open(io.BytesIO(logo)) as image:
+        if image.width * image.height > 16_000_000:
+            raise ValueError("Слишком большой логотип Excel.")
+        image = image.convert("RGBA")
+        white = Image.new("RGB", image.size, "white")
+        white.paste(image, mask=image.getchannel("A"))
+        stamp = io.BytesIO()
+        white.save(stamp, "PDF", quality=96, resolution=72)
+    graphic = PdfReader(stamp).pages[0]
+    output = pdf.with_suffix(".logo.pdf")
+    with pdf.open("rb") as stream:
+        writer = PdfWriter(clone_from=stream)
+        for page in writer.pages:
+            w, h = float(page.mediabox.width), float(page.mediabox.height)
+            scale = min(78 / white.width, 19 / white.height)
+            page.merge_transformed_page(graphic, Transformation().scale(scale).translate(
+                w - 29 - white.width * scale, h - 10 - white.height * scale))
+        writer.write(output)
+    output.replace(pdf)
+
+
 def render_summary(workbook, work, prepared=None, *, original=False, pdf_only=False):
     if sys.platform != "linux":
         raise ValueError("Вставка XLSX поддерживается обработчиком КАЦ на Linux с LibreOffice Calc.")
     pdf = work / "summary.pdf"
+    try:
+        caption, logo = sheet_branding(workbook)
+    except (KeyError, IndexError, StopIteration, xml.XMLSyntaxError, ValueError):
+        caption, logo = "", None
+    manual = workbook.with_name("kac-caption.txt")
+    override = manual.read_text("utf8").strip() if manual.is_file() else ""
+    (work / "footer.txt").write_text(override or caption or DEFAULT_CAPTION, encoding="utf8")
     subprocess.run([
         "/usr/bin/python3", str(Path(__file__).with_name("export-libreoffice.py")),
         str(workbook), str(pdf), str(work), *(["--original-xlsx"] if original else [str(prepared)] if prepared else []),
     ], check=True, timeout=300)
-    if not original:
-        align_summary_tables(pdf, work)
+    align_summary_tables(pdf, work, align=not original)
+    if logo:
+        try:
+            add_sheet_logo(pdf, logo)
+        except (OSError, ValueError, Image.DecompressionBombError):
+            print("KAC:notice Не удалось вставить логотип. Проверьте изображение вверху справа.", flush=True)
     if prepared and not original:
         # Calc writes explicit heights with customHeight=false. Excel can then
         # recalculate them on open and lose the extra space.
@@ -1418,7 +1547,7 @@ def render_summary(workbook, work, prepared=None, *, original=False, pdf_only=Fa
         if pdf_only:
             return
         for index, page in enumerate(document):
-            if original:
+            if original or os.getenv("KAC_PDF_ONLY") == "1":
                 # The final PDF gets the full Calc page. Word only needs a tagged slot for pagination.
                 png = work / f"summary-{index + 1}.png"
                 with closing(page), closing(page.render(scale=0.25)) as bitmap:
@@ -1503,7 +1632,7 @@ def check_pdfs(source_sections):
                          " Откройте эти PDF и сохраните их заново без защиты. Обработка страниц КП ещё не началась.")
 
 
-def duplicate_offers(source_sections):
+def duplicate_offers(source_sections, fingerprints=None):
     import hashlib
     duplicates = []
     hashes = {}
@@ -1511,6 +1640,8 @@ def duplicate_offers(source_sections):
         for offer in offers:
             with offer.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").digest()
+            if fingerprints is not None:
+                fingerprints[offer] = digest.hex()
             title = f"раздел №{section}, «{offer.name}»"
             if digest in hashes:
                 duplicates.append(f"Одинаковые PDF: {hashes[digest]} и {title}. Оба оставлены в книге.")
@@ -1535,7 +1666,8 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
         check_office(workbook)
     check_pdfs(source_sections)
     from revision import order_warnings, Remark, split_notices
-    duplicates = duplicate_offers(source_sections)
+    fingerprints = {}
+    duplicates = duplicate_offers(source_sections, fingerprints)
     entries = [(str(section),offer.name) for section,(_,files) in source_sections.items() for offer in files]
     duplicates.extend(order_warnings(dict(enumerate(entries,1))))
     for message in duplicates:
@@ -1547,18 +1679,22 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
         if workbook:
             print("KAC:spreadsheet", flush=True)
         summary_pages = render_summary(workbook, work, result / "summary.xlsx", original=original) if workbook else []
-        summary_title = (work / "summary-title.txt").read_text(encoding="utf-8") if summary_pages and not original else ""
         print("KAC:rendering", flush=True)
         sections = {}
         png_root = result / "Картинки"
         png_root.mkdir()
-        for section, (_, offers) in source_sections.items():
-            png_folder = png_root / f"Раздел {section}"
-            rows = render_offers(offers, png_folder)
-            sections[section] = rows
-            print(f"Раздел {section} — {len(offers)} КП, {len(rows)} стр.")
-            for offer in offers:
-                print(f"  {offer.name}")
+        tasks = [(section, offer) for section, (_, offers) in source_sections.items() for offer in offers]
+        # PDFium is not thread safe. Consume results in the original order.
+        with ProcessPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(render_cached, offer, png_root / f"Раздел {section}", fingerprints[offer])
+                       for section, offer in tasks]
+            for done, ((section, offer), future) in enumerate(zip(tasks, futures), 1):
+                rows, cached = future.result()
+                sections.setdefault(section, []).extend(rows)
+                print("KAC:item " + json.dumps([done, len(tasks), section, offer.name, cached, len(rows)]), flush=True)
+                if done == len(tasks) or tasks[done][0] != section:
+                    print(f"Раздел {section} — {len(source_sections[section][1])} КП, {len(sections[section])} стр.")
+        print("KAC:writing", flush=True)
         if empty:
             print(f"Разделы без PDF: {', '.join(map(str, empty))}.")
         if not approve and input("Собрать этот список? [д/н] ").strip().lower() not in {"д", "да", "y"}:
@@ -1566,10 +1702,11 @@ def assemble(source, folder, output, *, approve, workbook=None, original=False):
         name = f"КАЦ — раздел {next(iter(sections))}" if single else "КАЦ — полный комплект"
         docx = result / f"{name}.docx"
         pdf = docx.with_suffix(".pdf")
-        write_document(source, docx, titles, sections, single, summary_pages, summary_title)
+        write_document(source, docx, titles, sections, single, summary_pages)
         print("Обновление оглавления и экспорт PDF…")
         warnings = preliminary + duplicates
         pages = check_pagination(sections, export(docx, pdf, work / "pages.json"), warnings)
+        print("KAC:checking", flush=True)
         if summary_pages:
             restore_vector_summary(pdf, work / "summary.pdf", original=original, report=pages, warnings=warnings)
         if warnings:

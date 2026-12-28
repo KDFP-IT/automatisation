@@ -30,7 +30,7 @@ async function postPart(url, body) {
   }
 }
 
-async function upload({ docx, xlsx, offers = [], original = false, action = 'assemble', pages = '', insertion = 'auto', book, replacement, revision, sections, edits }, onProgress, onWarnings) {
+async function upload({ docx, xlsx, caption, offers = [], original = false, action = 'assemble', pages = '', insertion = 'auto', book, replacement, revision, sections, edits }, onProgress, onWarnings) {
   const files = offers.map(({ file, path }) => ({ file, path, kind: 'offer' }))
   if (xlsx) files.unshift({ file: xlsx, path: xlsx.name, kind: 'xlsx' })
   if (docx) files.unshift({ file: docx, path: docx.name, kind: 'docx' })
@@ -42,7 +42,7 @@ async function upload({ docx, xlsx, offers = [], original = false, action = 'ass
   const total = files.reduce((sum, entry) => sum + entry.file.size, 0)
   const { id } = await request(`${api}/uploads`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ files: files.length, original, action, pages, insertion, revision, sections, edits: edits?.map(({ file, ...params }) => params), workbook: Boolean(xlsx) })
+    body: JSON.stringify({ files: files.length, caption, original, action, pages, insertion, revision, sections, edits: edits?.map(({ file, ...params }) => params), workbook: Boolean(xlsx) })
   })
   const base = `${api}/uploads/${id}`
   let sent = 0
@@ -77,6 +77,17 @@ export function useKacJob() {
   const job = ref(null)
   const earlyWarnings = ref([])
 
+  const active = ref('')
+  const stopping = ref(false)
+  const storage = 'kac.pending.v1'
+  function pending() {
+    try { return JSON.parse(sessionStorage.getItem(storage)) } catch { return null }
+  }
+  async function stop() {
+    stopping.value = true
+    try { await request(api + '/jobs/' + active.value + '/stop', { method: 'POST' }) }
+    catch { stopping.value = false; earlyWarnings.value = ['Не удалось остановить обработку. Повторите попытку.'] }
+  }
   async function run(options) {
     busy.value = true
     progress.value = 0
@@ -84,15 +95,22 @@ export function useKacJob() {
     job.value = null
     earlyWarnings.value = []
     try {
-      const { id } = await upload(options, fraction => {
+      const { id } = options.resume || await upload(options, fraction => {
         progress.value = Math.round(fraction * 15)
       }, warnings => { earlyWarnings.value = warnings })
+      if (options.action !== 'inspect') {
+        active.value = id
+        try { sessionStorage.setItem(storage, JSON.stringify({ id, editing: options.action === 'batch', start: options.start })) } catch {}
+      }
       stage.value = 'queued'
       progress.value = Math.max(progress.value, 15)
       let current = { status: 'queued', progress: 0.15 }
       do {
         await pause(1200)
         current = await request(`${api}/jobs/${id}`)
+        if (['done','error'].includes(current.status) && pending()?.id === id) {
+          try { sessionStorage.removeItem(storage) } catch {}
+        }
         if (current.status === 'error') throw new Error(current.error)
         if (current.warnings?.length) earlyWarnings.value = current.warnings
         job.value = current
@@ -103,9 +121,11 @@ export function useKacJob() {
       stage.value = 'done'
       return { ...current, id }
     } finally {
+      active.value = ''
+      stopping.value = false
       busy.value = false
     }
   }
 
-  return { busy, progress, stage, job, run, earlyWarnings }
+  return { active, stopping, stop, pending, busy, progress, stage, job, run, earlyWarnings }
 }
