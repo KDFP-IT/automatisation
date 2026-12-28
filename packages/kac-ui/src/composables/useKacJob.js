@@ -36,13 +36,13 @@ async function upload({ docx, xlsx, offers = [], original = false, action = 'ass
   if (docx) files.unshift({ file: docx, path: docx.name, kind: 'docx' })
   if (book) files.push({ file: book, kind: 'book', path: book.name })
   if (replacement) files.push({ file: replacement, kind: 'replacement', path: replacement.name })
-  for (const { file } of edits || []) {
-    if (file) files.push({ file, kind: 'replacement', path: file.name })
+  for (const { file, summary } of edits || []) {
+    if (file) files.push({ file, kind: summary ? 'xlsx' : 'replacement', path: file.name })
   }
   const total = files.reduce((sum, entry) => sum + entry.file.size, 0)
   const { id } = await request(`${api}/uploads`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ files: files.length, original, action, pages, insertion, revision, sections, edits: edits?.map(({ action, pages, insertion }) => ({ action, pages, insertion })), workbook: Boolean(xlsx) })
+    body: JSON.stringify({ files: files.length, original, action, pages, insertion, revision, sections, edits: edits?.map(({ file, ...params }) => params), workbook: Boolean(xlsx) })
   })
   const base = `${api}/uploads/${id}`
   let sent = 0
