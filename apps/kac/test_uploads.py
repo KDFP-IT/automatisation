@@ -83,6 +83,18 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(len(list(self.folder.rglob("*.pdf"))), 501)
         self.assertEqual(self.client.post(self.url + "/finish").status_code, 202)
 
+    def test_sheet_caption_reads_project_and_handles_empty_footer(self):
+        for footer in ('&amp;C&amp;10Мост через реку', ''):
+            buf = BytesIO()
+            with ZipFile(buf, "w") as archive:
+                archive.writestr("xl/workbook.xml", '<workbook xmlns:r="urn:id"><sheets><sheet r:id="r1"/></sheets></workbook>')
+                archive.writestr("xl/_rels/workbook.xml.rels", '<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>')
+                archive.writestr("xl/worksheets/sheet1.xml", f'<worksheet><headerFooter><oddFooter>{footer}</oddFooter></headerFooter></worksheet>')
+            buf.seek(0)
+            response = self.client.post("/kac/api/sheet-caption", data={"file": (buf, "test.xlsx")})
+            self.assertEqual(response.json["fallback"], not footer)
+            self.assertEqual(response.json["title"], "Мост через реку" if footer else "Сводная таблица результатов конъюнктурного анализа")
+
     def test_xlsx_uses_the_same_retryable_upload(self):
         self.start(3)
         self.assertEqual(self.chunk(0, 0, 3, "docx", "смета.docx", b"doc").status_code, 200)

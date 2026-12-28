@@ -12,6 +12,31 @@ class PdfChangesTest(unittest.TestCase):
         self.folder = Path(self.enterContext(TemporaryDirectory()))
         self.make_book("book", [100, 200, 300, 400])
 
+    def test_render_cache_isolation_integrity_and_expiry(self):
+        import os
+        from unittest.mock import patch
+        import offer_cache
+        from assemble import render_cached
+
+        root = self.folder / "cache"
+        source = self.folder / "book.pdf"
+        def render(user, digest):
+            with patch.dict(os.environ, KAC_CACHE=str(root / user)):
+                return render_cached(source, self.folder / "render", digest)[1]
+
+        digest = offer_cache.key(source.read_bytes())
+        self.assertFalse(render("one", digest))
+        self.assertTrue(render("one", digest))
+        self.assertFalse(render("two", digest))
+        path = next((root / "one").iterdir())
+        path.write_bytes(b"broken")
+        self.assertFalse(render("one", digest))
+        os.utime(path, (0, 0))
+        offer_cache.prune(root)
+        self.assertFalse(path.exists())
+        source.write_bytes(source.read_bytes() + b"\n")
+        self.assertFalse(render("two", offer_cache.key(source.read_bytes())))
+
     def test_calc_footer_clip_only(self):
         from assemble import repair_calc_footer
         from pypdf.generic import DecodedStreamObject
@@ -30,6 +55,15 @@ class PdfChangesTest(unittest.TestCase):
                                                       b"11.2515 1145.103 7.3455") + table)
         repair_calc_footer(page)
         self.assertEqual(page.get_contents().get_data(), fixed)
+
+        # A3 export can put both clips in a single marked-content block.
+        shared = header.split(b"EMC")[0] + block.split(b"BMC")[1]
+        stream = DecodedStreamObject()
+        stream.set_data(shared + table)
+        page.replace_contents(stream)
+        repair_calc_footer(page)
+        self.assertEqual(page.get_contents().get_data(), shared.replace(
+            b" 14.185 1145.103 4.412", b" 11.2515 1145.103 7.3455") + table)
 
     def make_book(self, name, widths):
         writer = PdfWriter()
