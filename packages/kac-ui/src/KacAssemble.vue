@@ -16,17 +16,18 @@ const book = ref()
 const catalog = ref()
 const inspecting = ref(false)
 let editId = 0
-const newEdit = () => ({ id: ++editId, action: 'replace', insertion: 'new', range: '', offer: '', file: undefined })
+const newEdit = () => ({ id: ++editId, summary: false, original: false, action: 'replace', insertion: 'new', range: '', offer: '', file: undefined })
 const edits = ref([newEdit()])
 const plan = computed(() => edits.value.map(row => ({
-  action: row.action, insertion: row.insertion,
+  action: row.action, insertion: row.insertion, summary: row.summary, original: row.original,
   pages: row.range.trim().replace(/\s*[-–—]\s*/g, '-'),
   file: row.action === 'delete' ? undefined : row.file
 })))
 const operations = [
   { id: 'replace', label: 'Заменить', icon: 'i-lucide-replace' },
   { id: 'insert', label: 'Добавить', icon: 'i-lucide-file-plus-2' },
-  { id: 'delete', label: 'Удалить', icon: 'i-lucide-trash-2' }
+  { id: 'delete', label: 'Удалить', icon: 'i-lucide-trash-2' },
+  { id: 'summary', label: 'Сводная таблица Excel', icon: 'i-lucide-file-spreadsheet' }
 ]
 async function inspectBook() {
   error.value = ''
@@ -50,7 +51,26 @@ function chooseOffer(row, value) {
   error.value = ''
 }
 
+const sheets = computed(() => catalog.value?.summaryPages || [])
+const sheetRange = computed(() => {
+  const values = sheets.value
+  if (!values.length || values.at(-1) - values[0] + 1 !== values.length) return ''
+  return values.length === 1 ? String(values[0]) : values[0] + '-' + values.at(-1)
+})
+
+function sheetAction(row, action) {
+  row.action = action
+  row.range = action === 'replace' ? sheetRange.value : String(catalog.value.summaryAfter || '')
+  error.value = ''
+}
+
 function changeAction(row, action) {
+  if (row.summary !== (action === 'summary')) {
+    row.file = undefined
+    row.range = row.offer = ''
+    row.summary = action === 'summary'
+  }
+  if (row.summary) return sheetAction(row, sheets.value.length ? 'replace' : 'insert')
   row.action = action
   if (row.offer !== '') chooseOffer(row, row.offer)
   if (action === 'delete') row.file = undefined
@@ -77,10 +97,10 @@ function choosePdf(file, row) {
     catalog.value = undefined
     edits.value = [newEdit()]
   }
-  if (!(isBook ? /\.(pdf|docx)$/i : /\.pdf$/i).test(file.name) || !file.size) {
+  if (!(isBook ? /\.(pdf|docx)$/i : row.summary ? /\.xlsx$/i : /\.pdf$/i).test(file.name) || !file.size) {
     if (isBook) book.value = undefined
     else row.file = undefined
-    error.value = isBook ? 'Выберите заполненный DOCX или PDF.' : 'Выберите непустой файл PDF.'
+    error.value = isBook ? 'Выберите заполненный DOCX или PDF.' : row.summary ? 'Выберите непустую таблицу XLSX.' : 'Выберите непустой файл PDF.'
     return
   }
   error.value = ''
@@ -159,6 +179,7 @@ const stageLabel = computed(() => {
   if (stage.value === 'spreadsheet') return 'Проверяю печать сводной таблицы'
   if (stage.value === 'upload') return 'Загружаю файлы'
   if (stage.value === 'queued') return 'Задача в очереди'
+  if (stage.value === 'editing' && plan.value.some(row => row.summary)) return 'Вставляю сводную таблицу и обновляю нумерацию'
   if (stage.value === 'editing') return 'Сверяю КП и обновляю страницы PDF'
   if (stage.value === 'exporting') return 'Собираю PDF и оглавление'
   if (stage.value === 'rendering') {
@@ -263,6 +284,7 @@ function validate() {
     if (inspecting.value) found.push('Читаю страницы и ищу КП…')
     else if (!catalog.value) found.push('Загрузите готовый КАЦ в PDF или заполненный Word.')
     if (!catalog.value) return found
+    if (plan.value.filter(row => row.summary).length > 1) found.push('За один запуск можно изменить одну сводную таблицу.')
     const spans = []
     let removed = 0
     for (const [i, row] of plan.value.entries()) {
@@ -286,10 +308,15 @@ function validate() {
         }
         spans.push({ first, last, index: i + 1 })
         if (row.action === 'delete') removed += last - first + 1
+        if (row.summary && row.action === 'replace') {
+          if (sheets.value.some(n => n < first || n > last)) found.push(prefix + 'Укажите весь диапазон сводной таблицы.')
+          if (catalog.value.offers.some(item => item.first <= last && item.last >= first))
+            found.push(prefix + 'В диапазон таблицы попали страницы КП.')
+        }
         if (row.action === 'insert' && row.insertion === 'new' && catalog.value.offers.some(item => item.first <= first && item.last > first))
-          found.push(prefix + 'Для нового КП выберите последний лист предложения или режим продолжения.')
+          found.push(prefix + (row.summary ? 'Таблица не должна разделять страницы одного КП.' : 'Для нового КП выберите последний лист предложения или режим продолжения.'))
       }
-      if (row.action !== 'delete' && !row.file) found.push(prefix + 'Загрузите PDF с новыми страницами.')
+      if (row.action !== 'delete' && !row.file) found.push(prefix + (row.summary ? 'Загрузите сводную таблицу XLSX.' : 'Загрузите PDF с новыми страницами.'))
     }
     spans.sort((a,b) => a.first - b.first)
     for (let i = 1; i < spans.length; i++) {
@@ -439,7 +466,7 @@ onMounted(async () => {
               <strong>В документе {{ catalog.pages }} стр.</strong>
               <UButton type="button" color="neutral" variant="outline" icon="i-lucide-file-text" label="Открыть перед правкой" @click="openPdf(catalog.id)" />
             </div>
-            <p v-if="catalog.word" class="text-sm text-muted">Word переведён в PDF. Номера страниц могут отличаться от Word. Сверьтесь с предпросмотром.</p>
+            <p v-if="catalog.word" class="text-sm text-muted">Word переведён в PDF. {{ catalog.normalized ? 'В разделах прайс-листов восстановлена сквозная нумерация.' : 'Номера страниц могут отличаться от Word.' }} Сверьтесь с предпросмотром.</p>
             <p class="text-sm text-muted">Все номера берите из исходного PDF, включая обложку. При добавлении действий пересчитывать страницы не нужно.</p>
             <fieldset v-for="(row, i) in edits" :key="row.id" class="grid min-w-0 gap-4 rounded-xl border border-default p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
@@ -448,29 +475,41 @@ onMounted(async () => {
               </div>
               <div class="flex flex-wrap gap-2">
                 <UButton v-for="mode in operations" :key="mode.id" type="button" :label="mode.label" :icon="mode.icon"
-                  :aria-pressed="row.action === mode.id" :variant="row.action === mode.id ? 'solid' : 'outline'"
-                  :color="row.action === mode.id ? 'primary' : 'neutral'" @click="changeAction(row, mode.id)" />
+                  :aria-pressed="(row.summary ? 'summary' : row.action) === mode.id" :variant="(row.summary ? 'summary' : row.action) === mode.id ? 'solid' : 'outline'"
+                  :color="(row.summary ? 'summary' : row.action) === mode.id ? 'primary' : 'neutral'" @click="changeAction(row, mode.id)" />
+              </div>
+              <div v-if="row.summary" class="grid gap-3 rounded-xl bg-elevated/50 p-4 text-sm">
+                <div class="flex flex-wrap gap-4">
+                  <label><input type="radio" :checked="row.action === 'replace'" @change="sheetAction(row, 'replace')"> Заменить таблицу</label>
+                  <label v-if="!sheets.length"><input type="radio" :checked="row.action === 'insert'" @change="sheetAction(row, 'insert')"> Добавить таблицу</label>
+                </div>
+                <p class="text-muted">{{ sheetRange ? 'Найдены листы таблицы в PDF: ' + sheetRange + '. Проверьте диапазон перед заменой.' :
+                  sheets.length ? 'Листы таблицы идут не подряд. Сверьте диапазон с предпросмотром.' :
+                  row.action === 'replace' ? 'Метки таблицы не найдены. Укажите её страницы вручную.' :
+                  'Проверьте место вставки в предпросмотре. Обычно таблица идёт перед разделами с КП.' }}</p>
+                <UCheckbox v-model="row.original" label="Сохранить оформление Excel"
+                  :description="row.original ? 'Останутся поля, масштаб и разбиение из Excel. Оставьте место справа внизу под номер страницы.' : 'Автооформление для альбомного А3. Нумерация продолжится по порядку книги.'" />
               </div>
               <div class="grid gap-3 sm:grid-cols-2">
                 <label class="grid gap-2 text-sm">{{ row.action === 'insert' ? 'После какой страницы' : row.action === 'delete' ? 'Страницы и диапазоны через запятую' : 'Страница или диапазон' }}
                   <UInput v-model="row.range" :placeholder="row.action === 'insert' ? '40' : row.action === 'delete' ? '10, 20, 25–27' : '41 или 41–43'" class="w-full" @input="error = ''; row.offer = ''" />
                 </label>
-                <label v-if="catalog.offers.length" class="grid min-w-0 gap-2 text-sm">Выбрать КП целиком
+                <label v-if="!row.summary && catalog.offers.length" class="grid min-w-0 gap-2 text-sm">Выбрать КП целиком
                   <select :value="row.offer" class="w-full min-w-0 rounded-lg border border-default bg-default p-2" @change="chooseOffer(row, $event.target.value)">
                     <option value="">Указать страницы вручную</option>
                     <option v-for="(offer, j) in catalog.offers" :key="j" :value="j">{{ offer.first }}–{{ offer.last }} · {{ offer.name }}</option>
                   </select>
                 </label>
               </div>
-              <div v-if="row.action === 'insert'" class="flex flex-wrap gap-4 text-sm">
+              <div v-if="!row.summary && row.action === 'insert'" class="flex flex-wrap gap-4 text-sm">
                 <label><input v-model="row.insertion" type="radio" value="new"> Новое КП с отдельной закладкой</label>
                 <label><input v-model="row.insertion" type="radio" value="continue"> Продолжение выбранного КП</label>
               </div>
               <label v-if="row.action !== 'delete'" class="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-default p-4 text-sm hover:border-primary focus-within:border-primary"
                 @dragover.prevent @drop.prevent="choosePdf($event.dataTransfer.files[0], row)">
                 <UIcon name="i-lucide-file-plus-2" class="size-5 shrink-0 text-primary" />
-                <span class="break-all">{{ row.file?.name || 'Выберите или перетащите PDF с новыми страницами' }}</span>
-                <input type="file" class="sr-only" accept=".pdf" @change="choosePdf($event.target.files[0], row); $event.target.value = ''">
+                <span class="break-all">{{ row.file?.name || (row.summary ? 'Выберите или перетащите таблицу XLSX' : 'Выберите или перетащите PDF с новыми страницами') }}</span>
+                <input type="file" class="sr-only" :accept="row.summary ? '.xlsx' : '.pdf'" @change="choosePdf($event.target.files[0], row); $event.target.value = ''">
               </label>
             </fieldset>
             <UButton type="button" class="justify-self-start" variant="outline" icon="i-lucide-plus" label="Добавить действие" :disabled="edits.length >= 100" @click="edits.push(newEdit()); error = ''" />

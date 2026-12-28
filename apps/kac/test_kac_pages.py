@@ -57,6 +57,110 @@ class PdfChangesTest(unittest.TestCase):
         reader = self.read([200, 210, 220, 444])
         self.assertEqual(reader.get_destination_page_number(reader.outline[0]), 0)
 
+    def test_summary_upload_order_and_format(self):
+        from io import BytesIO
+        from uploads import Upload, parse_edits
+        edits, files = parse_edits([
+            dict(action="replace", pages="4"),
+            dict(action="insert", pages="1", summary=True, original=True),
+        ], 4)
+        transfer = Upload(self.folder, "tester", 2, action="batch")
+        transfer.revision, transfer.batch = "source", files
+        transfer.append(0, 0, 3, "replacement", "offer.pdf", BytesIO(b"pdf"))
+        with self.assertRaises(ValueError):
+            transfer.append(1, 0, 3, "replacement", "offer.pdf", BytesIO(b"pdf"))
+        transfer.append(1, 0, 3, "xlsx", "sheet.xlsx", BytesIO(b"abc"))
+        self.assertEqual((self.folder / "summary.xlsx").read_bytes(), b"abc")
+        self.assertTrue(edits[0]["original"])
+        self.assertEqual(edits[1]["file"], "replacement-0.pdf")
+
+    def test_protect_offers_and_existing_summary(self):
+        from revision import validate_summary
+        from uploads import parse_edits
+        catalog = dict(summaryPages=[2, 3], offers=[dict(first=4, last=5)])
+        for action, pages in [("replace","2"), ("replace","2-4"), ("insert","1")]:
+            with self.assertRaises(ValueError):
+                validate_summary(parse_edits([dict(action=action, pages=pages, summary=True)], 5)[0], catalog)
+        row = dict(action="replace", pages="2-3", summary=True)
+        validate_summary(parse_edits([row], 5)[0], catalog)
+        with self.assertRaises(ValueError):
+            parse_edits([row, dict(action="insert", pages="1", summary=True)], 5)
+
+    def test_summary_insert_and_shrink_preserves_tags(self):
+        from unittest.mock import patch
+        from uploads import parse_edits
+        from revision import inspect_book
+        import shutil
+        for action, pages, widths, expected in [
+            ("insert", "2", [551,552], [100,200,551,552,300,400]),
+            ("replace", "3-4", [553], [100,200,553,300,400]),
+        ]:
+            edits,_ = parse_edits([dict(action=action, pages=pages, summary=True)], 6)
+            def export(workbook, folder, **kwargs):
+                writer = PdfWriter()
+                for w in widths:
+                    writer.add_blank_page(w, 500)
+                writer.write(folder / "summary.pdf")
+            with patch("assemble.check_office"), patch("assemble.render_summary", side_effect=export):
+                edit_pdf(self.folder, "batch", "", edits=edits)
+            self.read(expected)
+            shutil.copyfile(self.folder / "result.pdf", self.folder / "book.pdf")
+            self.assertEqual(inspect_book(self.folder)["summaryPages"], list(range(3,3+len(widths))))
+
+    def test_word_scans_preserve_break_and_section(self):
+        from assemble import NS, xml
+        from revision import split_scan_paragraph
+        scan = '<w:r><w:drawing><wp:inline><wp:extent cx="6000000" cy="8400000"/></wp:inline></w:drawing></w:r>'
+        body = xml.fromstring((
+            f'<w:body xmlns:w="{NS["w"]}" xmlns:wp="{NS["wp"]}">'
+            '<w:p><w:pPr><w:sectPr/></w:pPr>' + scan * 3 +
+            '<w:r><w:br w:type="page"/></w:r></w:p></w:body>').encode())
+        self.assertTrue(split_scan_paragraph(body[0]))
+        self.assertEqual(len(body), 3)
+        for i, para in enumerate(body):
+            self.assertEqual(len(para.findall('w:r/w:drawing', NS)), 1)
+            self.assertEqual(len(para.findall('w:pPr/w:pageBreakBefore', NS)), int(i>0))
+            self.assertEqual(len(para.findall('w:pPr/w:sectPr', NS)), int(i==2))
+            self.assertEqual(len(para.findall('w:r/w:br', NS)), int(i==2))
+        self.assertFalse(split_scan_paragraph(body[-1]))
+
+    def test_word_appendix_restart(self):
+        from assemble import DOCUMENT, NS, xml, qname
+        from revision import continue_word_numbers
+        from zipfile import ZipFile
+        source = self.folder / "example.docx"
+        paragraphs = "".join(
+            f'<w:p><w:pPr><w:sectPr><w:pgNumType w:start="{n}"/></w:sectPr></w:pPr>'
+            f'<w:r><w:t>{title}</w:t></w:r></w:p>'
+            for n,title in [(2,"Основной текст"), (11,"ПРАЙС-ЛИСТЫ К РАЗДЕЛУ КАЦ №1 – Мост"),
+                            (11,"ПРАЙС-ЛИСТЫ К РАЗДЕЛУ КАЦ №2 – Свет")])
+        with ZipFile(source, "w") as archive:
+            archive.writestr(DOCUMENT, f'<w:document xmlns:w="{NS["w"]}"><w:body>{paragraphs}</w:body></w:document>')
+        self.assertTrue(continue_word_numbers(source))
+        with ZipFile(source) as archive:
+            doc = xml.fromstring(archive.read(DOCUMENT))
+            self.assertEqual([x.get(qname("w","start")) for x in doc.findall(".//w:pgNumType", NS)],
+                             ["2",None,None])
+        self.assertFalse(continue_word_numbers(source))
+
+    def test_summary_bookmark_without_offer_tags(self):
+        from revision import rebuild_outline, verify_outline
+        from pypdf.generic import NameObject, TextStringObject
+        writer = PdfWriter()
+        for i in range(4):
+            writer.add_blank_page(595,842)
+        writer.pages[1][NameObject("/KacSummary")] = TextStringObject("1")
+        writer.add_outline_item("Анализ цен",0)
+        ref = writer.add_outline_item("Прайс-листы",2)
+        writer.add_outline_item("11",2,parent=ref)
+        writer.add_outline_item("Предложение",3,parent=ref)
+        targets = rebuild_outline(writer,{})
+        self.assertEqual(targets,[("Анализ цен",1),("Сводная таблица",2),
+                                  ("Прайс-листы",3),("Предложение",4)])
+        path = self.folder/"outline.pdf"
+        writer.write(path)
+        verify_outline(path,{},targets)
+
     def test_conflicts(self):
         from uploads import parse_edits
         for pages in ("1,1", "1–3, 3", "1,2–4", "0", "5"):

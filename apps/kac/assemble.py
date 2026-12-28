@@ -1071,6 +1071,15 @@ def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto",
             size = last - first + 1
             extra = 0
             if edit.get("file"):
+                if edit.get("summary"):
+                    workbook = folder / "summary.xlsx"
+                    check_office(workbook)
+                    with TemporaryDirectory(dir=folder) as temp:
+                        try:
+                            render_summary(workbook, Path(temp), original=edit["original"], pdf_only=True)
+                        except (OSError, subprocess.SubprocessError) as error:
+                            raise ValueError("Не удалось напечатать Excel. Проверьте область печати и защиту книги.") from error
+                        (Path(temp) / "summary.pdf").replace(folder / edit["file"])
                 pdf = read(edit["file"], f"Действие {edit['index']}. Файл замены")
                 readers[edit["file"]] = pdf
                 extra = len(pdf.pages)
@@ -1089,6 +1098,9 @@ def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto",
                 continue
             replacement = readers[edit["file"]]
             size = edit["last"] - edit["start"] + 1
+            if edit.get("summary") and edit["original"]:
+                for sheet in replacement.pages:
+                    repair_calc_footer(sheet)
             for sheet in replacement.pages:
                 if sheet.rotation and not sheet.get("/Annots"):
                     sheet.transfer_rotation_to_content()
@@ -1355,7 +1367,7 @@ def align_summary_tables(pdf, work):
     aligned.replace(pdf)
 
 
-def render_summary(workbook, work, prepared=None, *, original=False):
+def render_summary(workbook, work, prepared=None, *, original=False, pdf_only=False):
     if sys.platform != "linux":
         raise ValueError("Вставка XLSX поддерживается обработчиком КАЦ на Linux с LibreOffice Calc.")
     pdf = work / "summary.pdf"
@@ -1403,6 +1415,8 @@ def render_summary(workbook, work, prepared=None, *, original=False):
     with pdfium.PdfDocument(pdf) as document:
         if not 1 <= len(document) <= 250:
             raise ValueError("Сводная таблица должна занимать от 1 до 250 страниц.")
+        if pdf_only:
+            return
         for index, page in enumerate(document):
             if original:
                 # The final PDF gets the full Calc page. Word only needs a tagged slot for pagination.

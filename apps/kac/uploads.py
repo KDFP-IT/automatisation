@@ -62,7 +62,11 @@ class Upload:
         if self.action != "assemble":
             expected = "book" if index == 0 and not self.revision else "replacement"
             word = self.action == "inspect" and name.lower().endswith(".docx")
-            if kind != expected or not (word or name.lower().endswith(".pdf")) or not total:
+            excel = self.action == "batch" and self.batch[index].get("summary")
+            if excel:
+                if kind != "xlsx" or not name.lower().endswith(".xlsx") or not total:
+                    raise ValueError("Для сводной таблицы выберите непустой XLSX.")
+            elif kind != expected or not (word or name.lower().endswith(".pdf")) or not total:
                 raise ValueError("Для правки страниц выберите непустые PDF в указанном порядке.")
             target = self.folder / (expected + (".docx" if word else ".pdf"))
             if expected == "replacement":
@@ -70,7 +74,7 @@ class Upload:
                 if self.action == "batch":
                     edit = self.batch[index]
                     edit["label"] = self.label
-                    target = self.folder / edit["file"]
+                    target = self.folder / ("summary.xlsx" if excel else edit["file"])
         elif kind == "docx" and index == 0 and name.lower().endswith(".docx"):
             target = self.folder / "source.docx"
         elif kind == "xlsx" and name.lower().endswith(".xlsx"):
@@ -117,6 +121,9 @@ def parse_edits(rows, total):
         if not isinstance(row, dict) or row.get("action") not in ("replace", "insert", "delete"):
             raise ValueError(f"Действие {index}. Выберите способ правки.")
         action = row["action"]
+        summary = row.get("summary") is True
+        if summary and (action == "delete" or any(e.get("summary") for e in edits)):
+            raise ValueError("За один запуск можно добавить или заменить одну сводную таблицу.")
         insertion = row.get("insertion", "auto") if action == "insert" else "auto"
         pages = row.get("pages")
         if insertion not in ("auto", "continue", "new") or not isinstance(pages, str):
@@ -131,6 +138,8 @@ def parse_edits(rows, total):
             edit = dict(index=index, first=first, last=last, action=action, insertion=insertion, label="")
             if action != "delete":
                 edit["file"] = f"replacement-{len(files)}.pdf"
+                if summary:
+                    edit.update(summary=True, original=row.get("original") is True)
                 files.append(edit)
             edits.append(edit)
     edits.sort(key=lambda e: e["first"])

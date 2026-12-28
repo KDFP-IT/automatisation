@@ -234,7 +234,7 @@ def create_kac_app():
                         status=status["status"], pages=status.get("pages"), details={"action": action})
             for part in folder.glob("replacement-*.pdf"):
                 part.unlink(missing_ok=True)
-            for name in ("book.docx", "book.pdf", "replacement.pdf"):
+            for name in ("book.docx", "book.pdf", "replacement.pdf", "summary.xlsx"):
                 (folder / name).unlink(missing_ok=True)
 
     @app.after_request
@@ -352,10 +352,12 @@ def create_kac_app():
             if action == "batch":
                 try:
                     edits, files = parse_edits(data.get("edits"), source_job["pages"])
+                    from revision import validate_summary
+                    validate_summary(edits, source_job)
                 except ValueError as exc:
                     return jsonify(error=str(exc)), 400
                 if count != len(files):
-                    return jsonify(error="Для каждой вставки и замены нужен отдельный PDF."), 400
+                    return jsonify(error="Для каждой вставки и замены нужен отдельный файл."), 400
             folder = root / key
             folder.mkdir()
             uploads[key] = Upload(folder, owner, count, action=action, pages=pages,
@@ -393,8 +395,8 @@ def create_kac_app():
             index, offset = transfer.next_file, transfer.offset
         # The client waits for this acknowledgement before sending the next file.
         # Do not hold the global job lock while parsing a document.
-        if (finished and transfer.action == "assemble" and transfer.check_sections
-                and kind in ("docx", "xlsx")):
+        if finished and (kind == "xlsx" or
+                         (transfer.action == "assemble" and transfer.check_sections and kind == "docx")):
             from assemble import check_office
             titles = {n: str(n) for n in transfer.check_sections}
             try:

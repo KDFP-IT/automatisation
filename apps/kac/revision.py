@@ -24,11 +24,114 @@ def offers(path, book):
     return result
 
 
+def split_scan_paragraph(node):
+    """Preserve Word's page boundaries for full-sheet scans in a single paragraph."""
+    from copy import deepcopy
+    from assemble import NS, qname, xml
+    runs = node.findall("w:r", NS)
+    trailing = []
+    while runs and runs[-1].find("w:br", NS) is not None and all(
+            part.tag in (qname("w","br"),qname("w","rPr")) for part in runs[-1]):
+        trailing.insert(0, runs.pop())
+    if len(runs) < 2 or any(c.tag not in (qname("w","pPr"),qname("w","r")) for c in node):
+        return False
+    for run in runs:
+        extent = run.find("w:drawing/wp:inline/wp:extent", NS)
+        if (extent is None or min(int(extent.get(k, 0)) for k in ("cx","cy")) < 4000000
+                or len(run.findall("w:drawing", NS)) != 1
+                or run.find("w:t", NS) is not None or run.find("w:br", NS) is not None):
+            return False
+    props = node.find("w:pPr", NS)
+    if props is None:
+        props = xml.Element(qname("w","pPr"))
+        node.insert(0, props)
+    section = props.find("w:sectPr", NS)
+    if section is not None:
+        props.remove(section)
+    previous = node
+    for run in runs[1:]:
+        paragraph = xml.Element(qname("w","p"))
+        copy = deepcopy(props)
+        if copy.find("w:pageBreakBefore", NS) is None:
+            copy.insert(0, xml.Element(qname("w","pageBreakBefore")))
+        paragraph.append(copy)
+        paragraph.append(run)
+        previous.addnext(paragraph)
+        previous = paragraph
+    previous.extend(trailing)
+    if section is not None:
+        previous[0].append(section)
+    return True
+
+
+def continue_word_numbers(source):
+    """Continue numbering through the price lists in the private upload only."""
+    from zipfile import ZipFile
+    from assemble import DOCUMENT, DIVIDER, NS, paragraph_text, qname, xml
+
+    start = qname("w", "start")
+    with ZipFile(source) as archive:
+        root = xml.fromstring(archive.read(DOCUMENT))
+        earlier_start = changed = appendix = split = False
+        for node in list(root.find("w:body", NS)):
+            if node.tag == qname("w", "p") and DIVIDER.match(paragraph_text(node)):
+                if node.find("w:pPr/w:sectPr", NS) is not None:
+                    appendix = True
+            section = node if node.tag == qname("w", "sectPr") else node.find("w:pPr/w:sectPr", NS)
+            if appendix and node.tag == qname("w","p"):
+                split |= split_scan_paragraph(node)
+            if section is None:
+                continue
+            numbering = section.find("w:pgNumType", NS)
+            if numbering is None or start not in numbering.attrib:
+                continue
+            if appendix and earlier_start:
+                del numbering.attrib[start]
+                changed = True
+            earlier_start = True
+        if not (changed or split):
+            return False
+        tmp = source.with_suffix(".tmp")
+        with ZipFile(tmp, "w") as out:
+            for part in archive.infolist():
+                data = (xml.tostring(root, encoding="UTF-8", xml_declaration=True, standalone=True)
+                        if part.filename == DOCUMENT else archive.read(part))
+                out.writestr(part, data)
+    tmp.replace(source)
+    return changed
+
+
+def trim_word_padding(path, book):
+    """Writer can append a parity page containing only its line-width command."""
+    from pypdf import PdfWriter
+    last = len(book.pages) - 1
+    page = book.pages[last]
+    if not last or page.get("/Annots") or page.get("/KacOffer") or page.get("/KacSummary"):
+        return book
+    if not page.get("/Contents") or page.get_contents().get_data().strip() != b"0.1 w":
+        return book
+    if any(n == last+1 for _,n,_ in internal_links(book,last)):
+        return book
+    def points_here(items):
+        return any(points_here(t) if isinstance(t,list) else book.get_destination_page_number(t)==last
+                   for t in items)
+    if points_here(book.outline) or points_here(book.named_destinations.values()):
+        return book
+    writer = PdfWriter(clone_from=book)
+    writer.remove_page(last)
+    with path.with_suffix(".trim.pdf").open("wb") as stream:
+        writer.write(stream)
+    path.with_suffix(".trim.pdf").replace(path)
+    return PdfReader(path)
+
+
 def inspect_book(folder):
     source = folder / "book.docx"
     path = folder / "book.pdf"
+    normalized = False
     if source.exists():
         try:
+            normalized = continue_word_numbers(source)
             subprocess.run(["/usr/bin/python3", str(Path(__file__).with_name("export-libreoffice.py")),
                             str(source), str(path), str(folder)], check=True, timeout=300)
         except (OSError, subprocess.SubprocessError) as error:
@@ -37,6 +140,8 @@ def inspect_book(folder):
         book = PdfReader(path)
         if book.is_encrypted or not len(book.pages):
             raise ValueError
+        if source.exists():
+            book = trim_word_padding(path, book)
         mapping = offers(path, book)
     except Exception as error:
         raise ValueError("Не удалось прочитать страницы КАЦ. Проверьте открытие файла и сохраните копию без защиты.") from error
@@ -46,7 +151,36 @@ def inspect_book(folder):
             groups[-1]["last"] = i
         else:
             groups.append(dict(section=section, name=name, first=i, last=i))
-    return dict(pages=len(book.pages), offers=groups, word=source.exists())
+    sheets = sorted(summary_pages(path, book))
+    after = None
+    if not sheets:
+        # Only suggest a location if a price list heading actually exists.
+        def headings(items):
+            for entry in items:
+                if isinstance(entry, list):
+                    yield from headings(entry)
+                elif "ПРАЙС" in entry.title.upper() and "КАЦ" in entry.title.upper():
+                    yield book.get_destination_page_number(entry)
+        after = min((n for n in headings(book.outline) if n and n > 0 and (not groups or n < groups[0]["first"]-1)), default=None)
+    return dict(pages=len(book.pages), offers=groups, word=source.exists(),
+                summaryPages=sheets, summaryAfter=after, normalized=normalized)
+
+
+def validate_summary(edits, catalog):
+    sheets = set(catalog.get("summaryPages", []))
+    for edit in edits:
+        if not edit.get("summary"):
+            continue
+        first, last = edit["first"], edit["last"]
+        insert = edit["action"] == "insert"
+        if insert and sheets:
+            raise ValueError("В книге уже есть сводная таблица. Выберите замену.")
+        if not insert and not all(first <= n <= last for n in sheets):
+            raise ValueError("Укажите весь диапазон сводной таблицы, включая все найденные листы.")
+        for offer in catalog["offers"]:
+            if (offer["first"] <= first < offer["last"] if insert else
+                    first <= offer["last"] and last >= offer["first"]):
+                raise ValueError("Сводная таблица не должна разделять или заменять КП. Проверьте диапазон.")
 
 
 def internal_links(book, stop):
@@ -400,8 +534,38 @@ def verify_outline(path, expected=None, targets=None):
 def rebuild_outline(writer, mapping):
     """Replace exported field numbers with one destination per commercial offer."""
     import re
+    first_sheet = next((i for i, page in enumerate(writer.pages) if page.get("/KacSummary")), None)
     if not mapping:
-        return
+        if first_sheet is None:
+            return
+        # Manually filled Word books have headings but no individual offer tags.
+        # Keep their named hierarchy, discarding Writer's stale page-field labels.
+        def named(items):
+            result = []
+            for item in items:
+                if isinstance(item, list):
+                    if result:
+                        result[-1][2].extend(named(item))
+                    continue
+                title = item.title.strip()
+                index = writer.get_destination_page_number(item)
+                if title and not title.isdecimal() and title != "Сводная таблица" and index is not None and index >= 0:
+                    result.append((title, index, []))
+            return result
+
+        entries = named(writer.outline)
+        entries.append(("Сводная таблица", first_sheet, []))
+        writer.root_object.pop("/Outlines", None)
+        targets = []
+
+        def write(items, parent=None):
+            for title, index, children in sorted(items, key=lambda row: row[1]):
+                ref = writer.add_outline_item(title, index, parent=parent)
+                targets.append((title, index + 1))
+                write(children, ref)
+
+        write(entries)
+        return targets
     headings = {}
     groups = {}
     def visit(items):
@@ -418,6 +582,8 @@ def rebuild_outline(writer, mapping):
                 groups[match[1]] = page
             headings.setdefault(page, title)
     visit(writer.outline)
+    if first_sheet is not None:
+        headings.setdefault(first_sheet, "Сводная таблица")
     writer.root_object.pop("/Outlines", None)
     targets = []
     parents = {}
@@ -560,7 +726,7 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
         if not edit["added"]:
             continue
         try:
-            info = incoming_offer(mapping, edit)
+            info = None if edit.get("summary") else incoming_offer(mapping, edit)
         except ValueError as exc:
             raise ValueError(f"Действие {edit['index']}. {exc}") from exc
         for n in range(edit["dest"], edit["dest"] + edit["added"]):
@@ -574,6 +740,14 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
         page = writer.pages[n - 1]
         page[NameObject("/KacSection")] = TextStringObject(section)
         page[NameObject("/KacOffer")] = TextStringObject(name)
+    summary = summary_pages(path, book)
+    targets = {i: positions[i] for i in sorted(summary) if i not in changed}
+    sheets = set(targets.values())
+    for edit in edits:
+        if edit.get("summary"):
+            sheets.update(range(edit["dest"], edit["dest"] + edit["added"]))
+    for dest in sheets:
+        writer.pages[dest-1][NameObject("/KacSummary")] = TextStringObject("1")
     outline.update(expected=new, targets=rebuild_outline(writer, new))
     if notices is None:
         notices = []
@@ -587,7 +761,7 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
         if target not in positions:
             raise ValueError(f"Лист {target} — начало раздела в содержании. Сохраните заголовок или пересоберите структуру в Word.")
     for edit in edits:
-        if edit["added"]:
+        if edit["added"] and not edit.get("summary"):
             prefix = f"Действие {edit['index']}. " if len(edits) > 1 else ""
             for msg in duplicate_pages(path, mapping, path.with_name(edit["file"]), edit["label"], changed):
                 notices.append(Remark(prefix + msg) if isinstance(msg, Remark) else prefix + msg)
@@ -595,7 +769,6 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
     if len(numbers) < 2:
         notices.append("Не найдена сквозная нумерация. Для автоматического пересчёта используйте PDF из сборки КАЦ.")
         return {}
-    summary = summary_pages(path, book)
     offsets = {num-i for i,(num,_,_) in numbers.items() if i not in summary}
     if not offsets:
         notices.append("Для сквозной нумерации нужны номера страниц за пределами сводной таблицы.")
@@ -616,9 +789,6 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
         links.append((source,dest,number))
         if number != value:
             changes.setdefault(source, []).append((value,number,rect))
-    targets = {i: positions[i] for i in sorted(summary) if i not in changed}
-    for dest in targets.values():
-        writer.pages[dest-1][NameObject("/KacSummary")] = TextStringObject("1")
     plan_summary_numbers(path, targets, numbers, delta, changes, expected, notices)
     missing = []
     for i in range(start,len(book.pages)+1):
@@ -640,6 +810,11 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
         notices.append("Страницы PDF " + ", ".join(spans) + ". Отдельные номера в колонтитулах не найдены. "
                        "Листы учтены в общем количестве, их содержимое оставлено без изменений.")
     for edit in edits:
+        if edit.get("summary"):
+            source = path.with_name(edit["file"])
+            incoming = {i+1: edit["dest"]+i for i in range(edit["added"])}
+            plan_summary_numbers(source, incoming, footer_numbers(source, 1), delta, changes, expected, notices)
+            continue
         if not edit["added"] or edit["start"] < start:
             continue
         first = edit["start"]
@@ -723,6 +898,21 @@ def apply_numbers(output, changes, notices):
                             obj = candidates[0]
                             x, y = obj.get_matrix().get()[4:]
                             size = obj.get_font_size()
+                            if position is not None:
+                                # Keep the right-aligned contents column inside its link.
+                                # Shorten a separate dotted leader if a digit was added.
+                                x += (len(str(old))-len(str(new))) * size / 2
+                                if len(str(new)) > len(str(old)):
+                                    with closing(page.get_textpage()) as text:
+                                        for leader in page.get_objects(filter=[1], max_depth=1):
+                                            left, bottom, right, top = leader.get_bounds()
+                                            if not (left < x-10 < right and bottom-2 < y < top+2):
+                                                continue
+                                            leader.textpage = text
+                                            dots = leader.extract().strip()
+                                            if len(dots) >= 3 and not dots.strip(".…· "):
+                                                scale = min(1, (x-left-1.5)/(right-left))
+                                                leader.transform(pdfium.PdfMatrix(scale,0,0,1,left*(1-scale),0))
                             page.remove_obj(obj)
                             obj.close()
                             draw_number(doc, page, x, y, size, new, font)
