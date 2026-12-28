@@ -145,8 +145,7 @@ def create_kac_app():
             workbook = folder / "summary.xlsx"
             count = sum(1 for path in offers.rglob("*") if path.suffix.lower() == ".pdf")
             with lock:
-                jobs[key].update(offers_total=count, offers_done=0, cached=0, offer_pages=0,
-                                 estimate=round(8 + 1.8 * count), measured=time.time())
+                jobs[key].update(offers_total=count, offers_done=0, cached=0, offer_pages=0)
             workbook_args = ["--xlsx", str(workbook)] if workbook.is_file() else []
             if workbook_args and original:
                 workbook_args.append("--original-xlsx")
@@ -164,8 +163,6 @@ def create_kac_app():
                 processes[key] = process
                 if jobs[key].get("cancelled"):
                     terminate(process)
-            remaining = 8 + 1.8 * count
-            render_start = time.monotonic()
             tail = deque(maxlen=40)
             expired = []
 
@@ -183,28 +180,17 @@ def create_kac_app():
                     if line in {"KAC:preflight", "KAC:spreadsheet", "KAC:rendering"}:
                         with lock:
                             jobs[key].update(stage=line.split(":")[1])
-                            if line == "KAC:rendering":
-                                render_start = time.monotonic()
                     elif line.startswith("KAC:item "):
                         n, total, section, label, hit, pages = json.loads(line[9:])
-                        # Initial timings are calibrated on the 38-offer portal fixture.
-                        # Refine the estimate using observed speed and page density.
                         current = jobs[key]
                         hits = current["cached"] + int(hit)
                         rendered = current["offer_pages"] + pages
-                        expected_pages = max(total, rendered * total / n)
-                        export_seconds = 6 + .56 * expected_pages
-                        fit_seconds = expected_pages * (.44 - .40 * hits / n)
-                        rate = (time.monotonic() - render_start) / n
-                        remaining = export_seconds + fit_seconds + rate * (total - n)
                         with lock:
                             jobs[key].update(offers_done=n, offers_total=total, section=section,
-                                             cached=hits, offer_pages=rendered, estimate=round(remaining),
-                                             measured=time.time(), offer=label, progress=.25 + .4*n/total)
+                                             cached=hits, offer_pages=rendered, offer=label, progress=.25 + .4*n/total)
                     elif line in {"KAC:writing", "KAC:checking"}:
                         with lock:
-                            jobs[key].update(stage=line[4:], estimate=3 if line.endswith("checking") else round(remaining),
-                                             measured=time.time(), progress=.7 if line.endswith("writing") else .96)
+                            jobs[key].update(stage=line[4:], progress=.7 if line.endswith("writing") else .96)
                     elif line.startswith(("KAC:notice ", "KAC:remark ")):
                         with lock:
                             category = "remarks" if line.startswith("KAC:remark ") else "warnings"
@@ -217,8 +203,7 @@ def create_kac_app():
                                        progress=job["progress"])
                     elif "Обновление оглавления" in line:
                         with lock:
-                            jobs[key].update(stage="exporting", progress=0.82, measured=time.time(),
-                                             estimate=round(6 + .56 * jobs[key]["offer_pages"]))
+                            jobs[key].update(stage="exporting", progress=0.82)
             finally:
                 watchdog.cancel()
                 with lock:
@@ -280,8 +265,7 @@ def create_kac_app():
     def edit_job(key, action, pages, label, insertion, edits):
         folder = root / key
         with lock:
-            jobs[key].update(status="processing", stage="editing", progress=0.2,
-                             estimate=10 + 3 * len(edits or []), measured=time.time())
+            jobs[key].update(status="processing", stage="editing", progress=0.2)
         try:
             if jobs[key].get("cancelled"):
                 raise ValueError("Изменения отменены.")
@@ -293,15 +277,11 @@ def create_kac_app():
                 from assemble import edit_pdf
                 from revision import split_notices
                 warnings = []
-                edit_start = time.monotonic()
                 def report(stage, progress):
                     with lock:
                         if jobs[key].get("cancelled"):
                             raise ValueError("Изменения отменены.")
-                        spent = time.monotonic() - edit_start
-                        jobs[key].update(stage=stage, progress=progress, measured=time.time(),
-                                         estimate=round(max(3, spent * (1-progress) / progress,
-                                                            (10 + 3 * len(edits or [])) * (1-progress))))
+                        jobs[key].update(stage=stage, progress=progress)
                 count, removed, added = edit_pdf(folder, action, pages, label=label, notices=warnings, insertion=insertion, edits=edits, report=report)
                 status = dict(status="done", stage="done", progress=1, pages=count,
                               removed=removed, added=added, has_xlsx=False, **split_notices(warnings))
@@ -602,9 +582,7 @@ def create_kac_app():
             job = jobs.get(key)
             if job and job["owner"] == session.get("owner"):
                 if kind is None:
-                    data = {k: v for k, v in job.items() if k not in {"owner", "finished", "audit_user", "audit_name", "started", "measured"}}
-                    if "estimate" in data:
-                        data["estimate"] = max(0, round(data["estimate"] - (time.time() - job["measured"])))
+                    data = {k: v for k, v in job.items() if k not in {"owner", "finished", "audit_user", "audit_name", "started"}}
                     return data
                 if job["status"] == "done" and kind in DOWNLOADS:
                     file, name = DOWNLOADS[kind]

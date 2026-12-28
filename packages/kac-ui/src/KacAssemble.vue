@@ -198,18 +198,6 @@ const elapsed = computed(() => {
   const secs = Math.max(0, Math.floor((now.value - started.value) / 1000))
   return Math.floor(secs / 60) + ' мин ' + String(secs % 60).padStart(2, '0') + ' с'
 })
-const remainingTime = computed(() => {
-  if (stopping.value) return 'Остановка…'
-  if (stage.value === 'queued') return 'В очереди'
-  if (stage.value === 'upload') return 'Расчёт после загрузки'
-  const seconds = job.value?.estimate
-  if (seconds == null) return 'Оцениваю время…'
-  if (!seconds) return 'Уточняю прогноз…'
-  if (seconds < 10) return 'Менее 10 с'
-  const rounded = Math.ceil(seconds / 5) * 5
-  return '≈ ' + (rounded >= 60 ? Math.floor(rounded / 60) + ' мин ' : '') +
-    (rounded % 60 ? rounded % 60 + ' с' : '')
-})
 const steps = computed(() => editing.value
   ? ['Загрузка', 'Изменения', 'Сборка PDF', 'Проверка']
   : ['Загрузка', 'Проверка', 'Подготовка', 'Сборка книги', 'Содержание', 'Контроль'])
@@ -857,10 +845,20 @@ onMounted(async () => {
       <section v-else-if="phase === 'progress'" class="mt-6 rounded-xl border border-default bg-default px-6 py-10 text-center">
         <div class="mx-auto max-w-3xl text-left">
           <div class="flex items-center gap-6">
-            <div class="kac-book" aria-hidden="true">
-              <i class="left-page"></i><i class="right-page"></i>
-              <i class="turn-page"></i>
-            </div>
+            <svg class="kac-book" viewBox="0 0 112 80" fill="none" aria-hidden="true">
+              <path fill="#9d3906" d="M2 16Q2 11 7 11H105Q110 11 110 16V67Q110 72 105 72H66Q56 78 46 72H7Q2 72 2 67Z"/>
+              <g stroke-linejoin="round" stroke-width="2">
+                <path fill="#f3d9bd" stroke="#f3d9bd" d="M8 13H104V66H70Q61 66 56 70Q51 66 42 66H8Z"/>
+                <path fill="#fffaf4" stroke="#c86425" d="M10 6H40Q50 6 56 11Q62 6 72 6H102V62H72Q62 62 56 67Q50 62 40 62H10Z"/>
+                <path stroke="#e1ba95" d="M56 12V66"/>
+              </g>
+              <g stroke-linecap="round">
+                <path stroke="#bd4709" stroke-width="4" d="M20 19H37M66 19H83"/>
+                <path stroke="#bca48c" stroke-width="2" d="M20 30H46M20 37H46M20 44H46M20 51H36"/>
+                <path stroke="#e2d3c3" stroke-width="2" d="M66 30H92M66 37H92M66 44H92M66 51H82"/>
+                <path class="kac-writing" stroke="#a74917" stroke-width="2" pathLength="100" d="M66 30H92M66 37H92M66 44H92M66 51H82" />
+              </g>
+            </svg>
             <div class="min-w-0 flex-1">
               <div class="flex items-center justify-between gap-3 text-sm text-muted">
                 <span>{{ editing ? 'Редактирование КАЦ' : 'Сборка КАЦ' }}</span>
@@ -873,10 +871,6 @@ onMounted(async () => {
                 <div class="h-full rounded-full bg-primary transition-all duration-500" :style="{ width: progress + '%' }" />
               </div>
             </div>
-          </div>
-          <div class="mt-5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-primary/5 px-4 py-3">
-            <span class="flex items-center gap-2 text-sm"><UIcon name="i-lucide-clock" />Осталось примерно</span>
-            <strong class="tabular-nums text-primary">{{ remainingTime }}</strong>
           </div>
           <ol class="mt-6 grid grid-cols-2 gap-3 sm:flex sm:justify-between">
             <li v-for="(label, index) in steps" :key="label" class="flex items-center gap-1.5 text-sm"
@@ -1018,33 +1012,14 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.kac-book {
-  position:relative; flex:none; width:clamp(72px,10vw,112px); aspect-ratio:1.55;
-  perspective:340px; background:#a44309; border-radius:7px; transform:rotate(-4deg);
-  box-shadow:0 4px #79310b,0 10px 16px #69301121;
+.kac-book { flex: none; width: clamp(72px, 10vw, 112px); height: auto }
+@media (prefers-reduced-motion: no-preference) {
+  .kac-writing { stroke-dasharray: 100; animation: kac-write 3s ease-in-out infinite }
 }
-.kac-book i {
-  position:absolute; top:5%; height:86%; width:46%; left:50%;
-  border-radius:1px 5px 5px 1px; border:1px solid #e8cdb5;
-  background:linear-gradient(90deg,#ead8c7,#fffaf1 25%); box-shadow:0 2px #e6c6a9;
-}
-.kac-book i::after {
-  content:""; position:absolute; inset:24% 14% 12%;
-  background:repeating-linear-gradient(#b3a498 0 2px,transparent 2px 7px);
-  border-top:4px solid #d46423;
-}
-.kac-book .left-page { left:4%; transform:scaleX(-1) }
-.kac-book .turn-page { transform-origin:left center; opacity:0 }
-@media (prefers-reduced-motion:no-preference) {
-  .kac-book .turn-page { animation:kac-turn 1.8s linear infinite }
-}
-@keyframes kac-turn {
-  0%, 8% { opacity:0; transform:scaleX(1) skewY(0deg) }
-  16% { opacity:1; transform:scaleX(.98) skewY(-2deg) }
-  34% { opacity:1; transform:scaleX(.72) skewY(-11deg); box-shadow:6px 3px 6px #69301140 }
-  50% { opacity:1; transform:scaleX(0) skewY(-16deg) }
-  66% { opacity:1; transform:scaleX(-.72) skewY(-11deg); box-shadow:6px 3px 6px #69301140 }
-  84% { opacity:1; transform:scaleX(-.98) skewY(-2deg) }
-  92%, 100% { opacity:0; transform:scaleX(-1) skewY(0deg) }
+@keyframes kac-write {
+  0% { stroke-dashoffset: 100; opacity: 0 }
+  10% { opacity: 1 }
+  70%, 82% { stroke-dashoffset: 0; opacity: 1 }
+  100% { stroke-dashoffset: 0; opacity: 0 }
 }
 </style>
