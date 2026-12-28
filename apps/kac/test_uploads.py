@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from werkzeug.exceptions import NotFound
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
@@ -85,9 +86,16 @@ class UploadTest(unittest.TestCase):
     def test_xlsx_uses_the_same_retryable_upload(self):
         self.start(3)
         self.assertEqual(self.chunk(0, 0, 3, "docx", "смета.docx", b"doc").status_code, 200)
-        for offset, data in [(0, b"ab"), (0, b"ab"), (2, b"cd")]:
-            self.assertEqual(self.chunk(1, offset, 4, "xlsx", "сводная.xlsx", data).status_code, 200)
-        self.assertEqual((self.folder / "summary.xlsx").read_bytes(), b"abcd")
+        buffer = BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            archive.writestr("xl/workbook.xml", '<workbook><sheets><sheet name="Summary"/></sheets></workbook>')
+        workbook = buffer.getvalue()
+        split = len(workbook) // 2
+        first = workbook[:split]
+        for offset, data in [(0, first), (0, first), (split, workbook[split:])]:
+            response = self.chunk(1, offset, len(workbook), "xlsx", "сводная.xlsx", data)
+            self.assertEqual(response.status_code, 200)
+        self.assertEqual((self.folder / "summary.xlsx").read_bytes(), workbook)
         self.assertEqual(self.chunk(2, 0, 1, "xlsx", "другая.xlsx", b"x").status_code, 400)
         self.assertEqual(self.chunk(2, 0, 1, "offer", "Раздел 1 - Сеть/КП 1.1.pdf", b"p").status_code, 200)
         self.assertEqual(self.client.post(self.url + "/finish").status_code, 202)
