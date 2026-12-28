@@ -1452,19 +1452,50 @@ def sheet_branding(source, *, preview=False):
             if len(label) > len(caption) and re.search("[а-яА-ЯёЁa-zA-Z]", label):
                 caption = label
         drawing = root.find("{*}legacyDrawingHF")
-        if preview or drawing is None:
+        if preview or drawing is None or root.find("{*}headerFooter") is None:
             return caption, None
         vml = target(path, drawing.xpath("@*[local-name()='id']")[0])
         shape = xml.fromstring(part(vml)).find(".//{*}shape[@id='RH']/{*}imagedata")
         if shape is None:
             return caption, None
-        return caption, part(target(vml, shape.xpath("@*[local-name()='relid']")[0]))
+        data = part(target(vml, shape.xpath("@*[local-name()='relid']")[0]))
+        style = shape.getparent().get("style", "")
+        sizes = dict(re.findall(r"(width|height):\s*([\d.]+)pt", style))
+        setup = root.find("{*}pageSetup")
+        header = root.find("{*}headerFooter")
+        factor = 1.0
+        if setup is not None and header.get("scaleWithDoc", "1") not in ("0", "false"):
+            factor = float(setup.get("scale", "100")) / 100
+        label = header.findtext("{*}oddHeader") or ""
+        left = re.search(r"&L(.*?)(?=&[RC]|$)", label)
+        code = re.sub(r'&("[^"]*"|K[\da-fA-F]{6}|\d+|[A-Za-z])', "", left[1]).strip() if left else ""
+        return caption, (data, float(sizes.get("width", 78)) * factor,
+                         float(sizes.get("height", 19)) * factor, code)
+
+
+def header_positions(pdf, code):
+    with pdfium.PdfDocument(pdf) as document:
+        for page in document:
+            with closing(page), closing(page.get_textpage()) as text:
+                h = page.get_height()
+                anchor = None
+                if code:
+                    match = text.search(code).get_next()
+                    if match:
+                        start, length = match
+                        boxes = [text.get_charbox(i) for i in range(start, start + length)]
+                        x = min(b[0] for b in boxes)
+                        y = (min(b[1] for b in boxes) + max(b[3] for b in boxes)) / 2
+                        if x < page.get_width() / 3 and y > h - 90:
+                            anchor = x, y
+                yield anchor
 
 
 def add_sheet_logo(pdf, logo):
     from pypdf import PdfReader, PdfWriter, Transformation
 
-    with Image.open(io.BytesIO(logo)) as image:
+    data, width, height, code = logo
+    with Image.open(io.BytesIO(data)) as image:
         if image.width * image.height > 16_000_000:
             raise ValueError("Слишком большой логотип Excel.")
         image = image.convert("RGBA")
@@ -1476,11 +1507,14 @@ def add_sheet_logo(pdf, logo):
     output = pdf.with_suffix(".logo.pdf")
     with pdf.open("rb") as stream:
         writer = PdfWriter(clone_from=stream)
-        for page in writer.pages:
+        anchors = list(header_positions(pdf, code))
+        for page, anchor in zip(writer.pages, anchors, strict=True):
             w, h = float(page.mediabox.width), float(page.mediabox.height)
-            scale = min(78 / white.width, 19 / white.height)
+            margin, center = anchor or (29, h - 20)
+            scale = min(width / white.width, height / white.height,
+                        2 * (h - center) / white.height, w / 4 / white.width)
             page.merge_transformed_page(graphic, Transformation().scale(scale).translate(
-                w - 29 - white.width * scale, h - 10 - white.height * scale))
+                w - margin - white.width * scale, center - white.height * scale / 2))
         writer.write(output)
     output.replace(pdf)
 
