@@ -2,7 +2,7 @@ import re
 import hashlib
 import price_zones
 from functools import lru_cache
-from address_lookup import legal_address_by_inn, legal_address_result, settlement_regions
+from address_lookup import company_region, legal_address_result, settlement_regions
 from collections import defaultdict
 from io import BytesIO
 from pathlib import Path
@@ -62,6 +62,16 @@ def catalog_region(name):
 @lru_cache(maxsize=1)
 def zone_catalog():
     return {catalog_region(k):v for k,v in price_zones.load()['regions'].items()}
+
+
+def warehouse_hint(warehouse,inn,kpp):
+    # Only use the structured region and a matching settlement. Never use the
+    # legal address to decide which price zone the warehouse belongs to.
+    hint=catalog_region(company_region(inn,kpp))
+    if not hint or hint not in zone_catalog():
+        return ''
+    matches={catalog_region(r) for r in settlement_regions(warehouse,hint)}
+    return hint if matches=={hint} else ''
 
 
 def region_of(value):
@@ -383,15 +393,12 @@ def analyze(data, overrides=None, zone_override='', manifest=None, reference=Non
         supplier_region=region_of(warehouse)
         source=''
         if warehouse and region and not supplier_region:
-            registry_address,registry_note=legal_address_result(inn,kpp)
-            hint=region_of(registry_address)
-            candidates=settlement_regions(warehouse,hint) if hint else ()
-            if {region_of(candidate) for candidate in candidates}=={hint} and hint:
-                supplier_region=hint
-                source=f'Регион предположен по реквизитам организации и справочнику адресов: {hint}. Расположение склада требует подтверждения.'
-                if registry_note:
-                    source+=' '+registry_note
-                if source not in warnings: warnings.append(f'{name}: {source}')
+            supplier_region=warehouse_hint(warehouse,inn,kpp)
+            if supplier_region:
+                source=(f'По реквизитам организации и справочнику населённых пунктов DaData '
+                        f'предполагается регион «{supplier_region}». Проверьте расположение склада.')
+                warning=f'{name}: {source}'
+                if warning not in warnings: warnings.append(warning)
         supplier_zone=warehouse_zone(warehouse,supplier_region) if supplier_region else ''
         # Distinguish identically named settlements in different regions, and unresolved locations of different suppliers.
         address_key=norm(warehouse)

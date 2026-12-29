@@ -5,7 +5,7 @@ import pypdfium2 as pdfium
 cv2.setNumThreads(1)
 LABEL=cv2.imread(str(Path(__file__).with_name('approval-label.png')),0)
 SERIF=cv2.imread(str(Path(__file__).with_name('approval-serif.png')),0)
-def score(gray):
+def upright_score(gray):
     ratio=850/gray.shape[1]
     small=cv2.resize(gray,None,fx=ratio,fy=ratio,interpolation=cv2.INTER_AREA)
     best=0
@@ -17,9 +17,32 @@ def score(gray):
         if best>.63:break
     return best
 
+def score(gray):
+    # A scan may contain rotated pixels even when the PDF rotation is zero.
+    best=upright_score(gray)
+    if best>=.62:
+        return best
+    for turns in (2,1,3):
+        rotated=np.rot90(gray,turns)
+        # Screen at half resolution, confirm the full three lines at normal size.
+        ratio=425/rotated.shape[1]
+        small=cv2.resize(rotated,None,fx=ratio,fy=ratio,interpolation=cv2.INTER_AREA)
+        if small.shape[0]<32:
+            continue
+        if any(cv2.minMaxLoc(cv2.matchTemplate(
+                small,cv2.resize(template,(width,round(width*53/173)),interpolation=cv2.INTER_AREA),
+                cv2.TM_CCOEFF_NORMED))[1]>.41
+                for template,widths in ((LABEL,(87,80,73,66,59,94)),(SERIF,(92,86,96))) for width in widths):
+            best=max(best,upright_score(rotated))
+            if best>=.62:
+                break
+    return best
+
+
 import hashlib
 import re
 from io import BytesIO
+from functools import lru_cache
 from reportlab.pdfgen import canvas
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
@@ -131,19 +154,31 @@ def block(role,name):
 
 def locate(gray,width,height,length,position):
     # Search all blank bands, including beside short footers.
-    mask=cv2.medianBlur(gray,3)<223
-    scale=gray.shape[1]/width
     if length+20>width or height<60:return
+    # Retain thin table rules and light stamps. Ignore isolated scan noise only.
+    ink=(gray<235).astype(np.uint8)
+    _,labels,stats,_=cv2.connectedComponentsWithStats(ink)
+    keep=stats[:,cv2.CC_STAT_AREA]>=4
+    keep[0]=False
+    mask=cv2.dilate(keep[labels].astype(np.uint8),np.ones((5,5),np.uint8))
+    sx,sy=gray.shape[1]/width,gray.shape[0]/height
     top,bottom=9,int(height)-49
     if position=='top':bottom=min(bottom,int(height*.33)-40)
     if position=='bottom':top=max(top,int(height*.67))
-    if position=='middle':top,bottom=int(height*.33),int(height*.67)-40
-    for x in dict.fromkeys([min(58,int(width)-length-10),10,int(width)-length-10]):
-        counts=np.count_nonzero(mask[:,int(x*scale):int((x+length)*scale)],axis=1)
-        total=np.cumsum(np.r_[0,counts])
-        for y in range(bottom,top-1,-1):
-            if total[int((y+40)*scale)]==total[int(y*scale)]:
+    if position=='middle':top,bottom=int(height*.33),min(bottom,int(height*.67)-40)
+    # Choose the lowest free band across all columns before trying the header.
+    right=int(width)-length-10
+    preferred=min(58,right)
+    totals=[]
+    for x in dict.fromkeys([preferred,10,right,*range(10,right,12)]):
+        counts=np.count_nonzero(mask[:,int(x*sx):int(np.ceil((x+length)*sx))],axis=1)
+        totals.append((x,np.cumsum(np.r_[0,counts])))
+    for y in range(bottom,top-1,-1):
+        a,b=int(y*sy),int(np.ceil((y+40)*sy))
+        for x,total in totals:
+            if total[b]==total[a]:
                 return x,y
+
 
 def label(page,spot,lines,size):
     if page.rotation:page.transfer_rotation_to_content()
@@ -155,6 +190,40 @@ def label(page,spot,lines,size):
         c.drawString(spot[0]+2,float(box.height)-spot[1]-11-12*i,line)
     c.save()
     page.merge_translated_page(PdfReader(buf).pages[0],float(box.left),float(box.bottom))
+
+@lru_cache(maxsize=24)
+def printed_template(role, name, scale):
+    # Rasterize the same typeface and spacing as the export. Omit the signature
+    # line so handwriting over the line does not hide the customer's job title.
+    lines,size,_=block(role,name)
+    buf=BytesIO()
+    c=canvas.Canvas(buf,pagesize=(135,40))
+    c.setFont('Approval',size)
+    for i,line in enumerate(lines):
+        c.drawString(2,29-12*i,line)
+    c.save()
+    with pdfium.PdfDocument(buf.getvalue()) as doc:
+        return np.asarray(doc[0].render(scale=scale,grayscale=True).to_pil()).copy()
+
+
+def printed_score(gray,role,name,scale):
+    if not role.strip() or not name.strip():
+        return 0
+    try:
+        template=printed_template(role,name,round(scale,3))
+    except ValueError:
+        return 0
+    if min(gray.shape)<max(template.shape) or min(template.shape)<12:
+        return 0
+    best=0
+    for turns in (0,2,1,3):
+        value=cv2.minMaxLoc(cv2.matchTemplate(gray,np.rot90(template,turns),
+                                              cv2.TM_CCOEFF_NORMED))[1]
+        best=max(best,value)
+        if best>=.62:
+            break
+    return best
+
 
 def process(data,suppliers,role,name,manifest=None,filename='',choice=None,preview=False):
     from approval import manifest_suppliers
@@ -173,14 +242,19 @@ def process(data,suppliers,role,name,manifest=None,filename='',choice=None,previ
             why=reason
             plain=' '.join(words(text))
             roles=['управления городского развития',' '.join(words(role))]
-            existing=any(r and re.search(r'согласованн?о .{0,180}'+re.escape(r),plain) for r in roles)
+            # A supplier's own approval heading alone is not the customer's block.
+            compact=plain.replace(' ','')
+            existing=any(r and re.search(r'согласованн?о.{0,150}'+re.escape(r.replace(' ','')),compact)
+                         for r in roles)
             point=None
             if not existing:
                 p=rendered[i]
                 w,h=p.get_size()
                 if min(w,h)<50 or max(w,h)/min(w,h)>10:raise ValueError('Нестандартные размеры страницы')
                 gray=np.asarray(p.render(scale=min(1.6,2200/max(w,h))).to_pil().convert('L'))
-                confidence=score(gray)
+                confidence=printed_score(gray,role,name,min(1.6,2200/max(w,h)))
+                if confidence<.62:
+                    confidence=max(confidence,score(gray))
                 existing=confidence>=.62
             if existing:
                 key,why='existing','Уже есть блок согласования'
@@ -198,9 +272,10 @@ def process(data,suppliers,role,name,manifest=None,filename='',choice=None,previ
                 key,why='review','Возможна существующая отметка'
             else:
                 lines,size,length=block(role,name)
-                point=locate(gray,w,h,length,choice.get('position','auto'))
+                position=choice.get('position','auto')
+                point=locate(gray,w,h,length,position)
                 # Reserve a footer on dense scans without changing the sheet size.
-                reserve=(not point and choice.get('position','auto')=='auto'
+                reserve=((not point or point[1]<h*.33) and position=='auto'
                          and not text.strip() and not page.get('/Annots')
                          and page.cropbox==page.mediabox and float(page.cropbox.left)==0
                          and float(page.cropbox.bottom)==0 and h>=700 and w>=length+20

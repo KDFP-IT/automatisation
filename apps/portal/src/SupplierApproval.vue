@@ -49,12 +49,22 @@ async function loadZones(update=false){
 onMounted(()=>{loadPackages();loadZones()})
 watch(()=>route.query.package,()=>{if(route.params.tool==='supplier-approval')loadPackages()})
 
-const overrides=ref({}), zone=ref(''), role=ref('Заместитель Главы города, начальник управления городского развития'), name=ref('')
+const overrides=ref({}), zone=ref(''), role=ref('Заместитель Главы города, начальник управления городского развития'), name=ref('Н.Ю. Хаблюк')
 const stages={unknown:'Требует уточнения',local:'Местный',foreign:'Иногородний'}
 const sortedWarehouses=computed(()=>[...(result.value?.warehouses||[])].sort((a,b)=>Number((overrides.value[b.key]||b.status)==='unknown' || !!b.source)-Number((overrides.value[a.key]||a.status)==='unknown' || !!a.source)))
 const unknown=computed(()=>result.value?.warehouses.filter(w=>(overrides.value[w.key]||w.status)==='unknown').length||0)
 const choices=ref([]), previewUrl=ref(''), previewName=ref(''), changed=ref(false)
 const kept=ref({})
+function proposalIssue(item){
+  if(item.error) return 'Ошибка проверки'
+  if(item.status==='outside') return 'Поставщик отсутствует в КАЦ'
+  if(item.status==='unknown') return 'Неоднозначное соответствие КАЦ'
+  if(item.review) return 'Требуется проверка страниц'
+  return ''
+}
+const markedPlan=computed(()=>(result.value?.plan||[]).map((item,i)=>({item,i}))
+  .sort((a,b)=>Number(!!proposalIssue(b.item))-Number(!!proposalIssue(a.item))))
+const flaggedProposals=computed(()=>markedPlan.value.filter(({item,i})=>!excluded.value.has(i) && proposalIssue(item)).length)
 const duplicateGroups=computed(()=>result.value?.duplicates?.groups||[])
 const pendingDuplicates=computed(()=>duplicateGroups.value.some((group,g)=>kept.value[g]!==-1 && !group.indices.includes(kept.value[g])))
 const excluded=computed(()=>{
@@ -185,10 +195,14 @@ function download(data,name,mime){const bytes=Uint8Array.from(atob(data),c=>c.ch
       </div>
       <p class="text-sm text-muted my-2">К выгрузке {{result.plan.length-excluded.size}} из {{result.plan.length}} PDF. В режиме «Авто» отметки добавляются только для иногородних складов. Проверьте спорные страницы и уже подписанные документы. КП вне КАЦ остаются без отметок. В режиме «Свободное место» плотный скан может быть немного уменьшен в пределах листа. При выборе папки сохраняется её структура.</p>
       <p v-if="changed" class="text-sm text-warning">Настройки изменились. Обновите расчёт перед выгрузкой.</p>
+      <UAlert v-if="flaggedProposals && !changed" class="my-3" color="warning" variant="subtle" icon="i-lucide-alert-triangle"
+        :title="'Требуют внимания: '+flaggedProposals+' КП'"
+        description="Проверьте несовпадения с КАЦ и спорные страницы в начале списка. При автоматической обработке новые отметки на неоднозначных КП не добавляются."/>
       <div class="max-h-96 overflow-auto divide-y divide-default">
-        <div v-for="(item,i) in result.plan" v-show="!excluded.has(i)" :key="i" class="py-3 flex flex-wrap gap-2 items-center text-sm">
+        <div v-for="{item,i} in markedPlan" v-show="!excluded.has(i)" :key="i" class="py-3 flex flex-wrap gap-2 items-center text-sm">
           <div class="flex-1 min-w-48 break-words"><b>{{item.name}}</b>
-            <p class="text-muted">{{item.error || item.reason}}</p>
+            <p v-if="proposalIssue(item) && !changed" class="mt-1 font-medium text-warning">{{proposalIssue(item)}}</p>
+            <p :class="proposalIssue(item) && !changed ? 'text-warning' : 'text-muted'">{{item.error || item.reason}}</p>
             <p v-if="!item.error && !changed">Добавится {{item.added}} · Уже есть {{item.existing}} · Местные {{item.local}} · Пропуск {{item.skipped}}</p>
             <template v-if="!changed"><p v-for="d in item.details?.filter(x=>x.state==='review'||x.message.startsWith('Скан уменьшен'))" :key="d.page" class="text-warning">Стр. {{d.page}} · {{d.message}}</p></template>
           </div>
@@ -208,7 +222,10 @@ function download(data,name,mime){const bytes=Uint8Array.from(atob(data),c=>c.ch
   </UCard>
   <UCard v-if="output" class="mt-6"><template #header><h2 class="text-xl font-semibold">Готовые документы</h2></template>
     <div class="flex flex-wrap gap-3"><UButton v-if="output.docx" icon="i-lucide-download" @click="download(output.docx,'Согласование поставщиков.docx','application/vnd.openxmlformats-officedocument.wordprocessingml.document')">Скачать Word</UButton><UButton v-if="mode==='marks'" icon="i-lucide-file-archive" color="neutral" variant="outline" @click="download(output.zip,'Согласование поставщиков.zip','application/zip')">Скачать PDF (ZIP)</UButton></div>
-    <ul class="mt-4 text-sm divide-y divide-default"><li v-for="item in output.report" :key="item.name" class="py-2">{{item.name}} — {{item.error || `Добавлено: ${item.added}, уже есть: ${item.existing}, требуют проверки: ${item.review}`}}</li></ul>
+    <ul class="mt-4 text-sm divide-y divide-default"><li v-for="item in output.report" :key="item.name" class="py-2">
+      <p>{{item.name}} — {{item.error || `Добавлено: ${item.added}, уже есть: ${item.existing}, требуют проверки: ${item.review}, пропущено: ${item.skipped}`}}</p>
+      <p v-if="proposalIssue(item)" class="mt-1 text-warning">{{proposalIssue(item)}} · {{item.error || item.reason}}</p>
+    </li></ul>
     <ul class="mt-3 text-sm text-muted"><li v-for="warning in output.warnings" :key="warning">{{warning}}</li></ul>
   </UCard>
 </section>

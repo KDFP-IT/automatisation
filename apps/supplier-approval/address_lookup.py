@@ -100,10 +100,12 @@ def address_from_extract(pdf,inn):
     return address if len(address)<500 else ''
 
 
-def dadata_lookup(inn,kpp):
+@lru_cache(maxsize=1024)
+def _party(inn,kpp,period):
+    """Separate the printable address from the structured regional hint."""
     key=os.getenv('DADATA_API_KEY','')
-    if not key:
-        return ''
+    if not key or not re.fullmatch(r'\d{10}(?:\d{2})?',inn):
+        return '', ''
     query={'query':inn}
     if kpp:
         query['kpp']=kpp
@@ -115,24 +117,37 @@ def dadata_lookup(inn,kpp):
         with urllib.request.urlopen(req,timeout=5) as response:
             candidates=json.load(response).get('suggestions',[])
     except (OSError,ValueError):
-        return ''
+        return '', ''
     addresses=set()
+    regions=set()
     for candidate in candidates:
         data=candidate.get('data') or {}
         if data.get('inn')!=inn or (kpp and data.get('kpp')!=kpp) or data.get('invalid'):
             continue
         address=data.get('address') or {}
-        address_data=address.get('data') or {}
-        if address_data.get('qc') in (1,3,'1','3') or address_data.get('invalidity'):
+        fields=address.get('data') or {}
+        qc=str(fields.get('qc',''))
+        if fields.get('invalidity') or qc=='3':
+            continue
+        region=(fields.get('region_with_type') or '').strip()
+        if region and qc in ('0','1',''):
+            regions.add(region)
+        if qc=='1':
             continue
         value=address.get('unrestricted_value') or address.get('value')
         if value:
             addresses.add(value)
-    return next(iter(addresses)) if len(addresses)==1 else ''
+    return (next(iter(addresses)) if len(addresses)==1 else '',
+            next(iter(regions)) if len(regions)==1 else '')
 
 
 def dadata_address(inn,kpp):
-    return dadata_lookup(inn,kpp)
+    return _party(inn,kpp,int(time.time()//3600))[0]
+
+
+def company_region(inn,kpp):
+    # A head office in a different region cannot establish a branch location.
+    return _party(inn,kpp,int(time.time()//3600))[1]
 
 
 @lru_cache(maxsize=1024)
