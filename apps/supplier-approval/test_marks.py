@@ -26,6 +26,107 @@ class MarkTests(unittest.TestCase):
         self.assertEqual(stats['existing'], 4)
         self.assertEqual(repeated, output)
 
+    def test_rotated_scan_not_just_heading(self):
+        import numpy as np
+        import cv2
+        from marks import LABEL, score
+        scan = np.full((1200, 850), 255, dtype=np.uint8)
+        pattern = cv2.resize(LABEL, (173, 53), interpolation=cv2.INTER_AREA)
+        scan[970:987, 80:253] = pattern[:17]
+        self.assertLess(score(scan), .55)
+        scan[970:1023, 80:253] = pattern
+        for turns in range(4):
+            self.assertGreaterEqual(score(np.rot90(scan, turns)), .62)
+
+    def test_thin_table_rules_and_lower_right_space(self):
+        import numpy as np
+        from marks import locate
+        scan = np.full((842, 595), 255, dtype=np.uint8)
+        scan[420:842:24, :] = 100
+        scan[768:, 274:] = 255
+        x,y = locate(scan, 595, 842, 300, 'auto')
+        self.assertGreaterEqual(x, 274)
+        self.assertGreaterEqual(y, 768)
+        scan[420:842:24, :] = 100
+        self.assertIsNone(locate(scan, 595, 842, 300, 'bottom'))
+
+    def test_spaced_customer_role_in_text(self):
+        from reportlab.pdfgen.canvas import Canvas
+        stream = BytesIO()
+        c = Canvas(stream)
+        c.setFont('Approval', 10)
+        c.drawString(40, 80, 'С о г л а с о в а н о   начальник управ ления городского развития')
+        c.showPage()
+        c.save()
+        data = stream.getvalue()
+        output, stats = process(data, [], 'Начальник управления', 'И. Пример',
+                                choice={'action': 'include'})
+        self.assertEqual(stats['existing'], 1)
+        self.assertEqual(output, data)
+
+    def test_export_after_scanning(self):
+        import numpy as np
+        import pypdfium2 as pdfium
+        from marks import printed_score
+        role = 'Заместитель Главы города, начальник управления городского развития'
+        name = 'А. А. Пример'
+        writer = PdfWriter()
+        writer.add_blank_page(595,842)
+        buf = BytesIO()
+        writer.write(buf)
+        output,stats = process(buf.getvalue(), [], role, name, choice={'action':'include'})
+        self.assertEqual(stats['added'], 1)
+        with pdfium.PdfDocument(output) as doc:
+            scan = np.asarray(doc[0].render(scale=1.6,grayscale=True).to_pil()).copy()
+        for turns in range(4):
+            self.assertGreaterEqual(printed_score(np.rot90(scan,turns),role,name,1.6),.62)
+
+    def test_region_hint_does_not_authorize_printing_or_call_fns(self):
+        from unittest.mock import patch
+        import address_lookup as lookup
+        import approval
+        import json
+        inn,kpp='1234567890','123456789'
+        region='Кемеровская область - Кузбасс'
+        def party(qc,region=region,code=kpp):
+            return dict(data=dict(inn=inn,kpp=code,address=dict(
+                value='Непроверенный адрес',data=dict(qc=qc,region_with_type=region))))
+        self.addCleanup(lookup._party.cache_clear)
+        with patch.dict('os.environ',DADATA_API_KEY='test'), patch.object(
+                lookup.urllib.request,'urlopen') as request, patch.object(
+                approval,'settlement_regions',return_value=(region,)) as places, patch.object(
+                lookup,'fns_address',side_effect=AssertionError):
+            for rows in ([party('1')],[party(1)]):
+                lookup._party.cache_clear()
+                request.return_value.__enter__.return_value.read.return_value=json.dumps(dict(suggestions=rows))
+                hint=approval.warehouse_hint('п. Дмитриевка',inn,kpp)
+                self.assertEqual(hint,'кемеровская область')
+                self.assertEqual(approval.warehouse_zone('п. Дмитриевка',hint),'1')
+                self.assertEqual(lookup.dadata_address(inn,kpp),'')
+            for rows in ([party(3)],[party(1,code='000000000')],
+                         [party(1),party(1,'Томская область')],[party(1,'')]):
+                lookup._party.cache_clear()
+                request.return_value.__enter__.return_value.read.return_value=json.dumps(dict(suggestions=rows))
+                self.assertFalse(approval.warehouse_hint('п. Дмитриевка',inn,kpp))
+            lookup._party.cache_clear()
+            request.return_value.__enter__.return_value.read.return_value=json.dumps(dict(suggestions=[party(0)]))
+            self.assertTrue(lookup.dadata_address(inn,kpp))
+            for candidates in ((),('Томская область',),(region,'Томская область')):
+                places.return_value=candidates
+                self.assertFalse(approval.warehouse_hint('п. Дмитриевка',inn,kpp))
+
+    def test_ambiguous_price_zone_requires_review(self):
+        import approval
+        from unittest.mock import patch
+        region='новосибирская область'
+        with patch.object(approval,'company_region',return_value=region), patch.object(
+                approval,'settlement_regions',return_value=(region,)):
+            place='п. Берёзки'
+            self.assertEqual(approval.warehouse_hint(place,'1234567890','123456789'),region)
+            self.assertEqual(approval.locality(place,region,'1',region),'unknown')
+            self.assertEqual(approval.warehouse_zone('Новосибирск, Купино',region),'')
+            self.assertEqual(approval.locality('Купино',region,'1',region),'foreign')
+
     def test_warehouse(self):
         vendor = dict(inn='1234567890', kpp='123456789')
         rows = [dict(**vendor, identity=(vendor['inn'], vendor['kpp'], place),
