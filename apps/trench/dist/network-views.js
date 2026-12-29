@@ -6,7 +6,12 @@ import {drawEdgeMesh,drawWellMesh} from './scene3d.js';
 import {beddingColor} from './bedding-style.js';
 import {wellGeometry,resolveEdge,atStation,sectionAt,crossSection,lerp,degrees} from './network-model.js';
 export const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-export const fmt=(n,d=2)=>Number.isFinite(n)?n.toLocaleString('ru-RU',{minimumFractionDigits:d,maximumFractionDigits:d}):'—';
+const formatters=new Map();
+export function fmt(n,d=2){
+ if(!Number.isFinite(n))return '—';
+ if(!formatters.has(d))formatters.set(d,new Intl.NumberFormat('ru-RU',{minimumFractionDigits:d,maximumFractionDigits:d}));
+ return formatters.get(d).format(n);
+}
 const points=p=>p.map(a=>a.map(v=>Number.isFinite(v)?v.toFixed(2):0).join(',')).join(' ');
 const poly=(p,fill,stroke='#9daab4',attrs='')=>`<polygon points="${points(p)}" fill="${fill}" stroke="${stroke}" stroke-width="1" ${attrs}/>`;
 const line=(a,b,color='#a7b1b9',attrs='')=>`<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="${color}" ${attrs}/>`;

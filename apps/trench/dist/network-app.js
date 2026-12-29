@@ -15,7 +15,8 @@ import {beddingColor} from './bedding-style.js';
 import {moveLayer,setLayerThickness,layerThicknesses} from './layer-editing.js';
 import {kulkoD13} from './kulko-example.js';
 import {linkedViews,nearestStationRatio,profileRatio,clampRatio,stationInfo,reportTable} from './network-linked.js';
-import {VERSION,uid,seedProject,makeWell,makeEdge,makeSection,wellGeometry,resolveEdge,atStation,crossSection,sectionAt,calculateNetwork,validateProject,degrees,setSlopeMode} from './network-model.js';
+import {calculateNetwork,VERSION,uid,seedProject,makeWell,makeEdge,makeSection,wellGeometry,resolveEdge,atStation,crossSection,sectionAt,validateProject,degrees,setSlopeMode} from './network-model.js';
+import {CalculationQueue,calculationKey,pendingGeometry} from './calculation-queue.js';
 import {esc,fmt,drawPlan,drawEdge3d,drawProfile,drawSection,drawWell,bearing,planObjectFrame,planRegionFrame} from './network-views.js';
 const $=id=>document.getElementById(id),referenceExample=new URLSearchParams(location.search).get('project')==='kulko-d13',OLDSTORE=referenceExample?'kdfp-kulko-d13-v1':'kdfp-network-v3',STORE=OLDSTORE+'-constructor-v4';let p=referenceExample?kulkoD13():emptyProject(),loadMessage='';
 try{const saved=localStorage.getItem(STORE)||localStorage.getItem(OLDSTORE);if(saved)p=validateProject(JSON.parse(saved))}catch(e){loadMessage='Не удалось открыть сохранённый проект: '+e.message+' Открыта новая трасса; исходное хранилище сохранено.'}
@@ -27,8 +28,14 @@ function normalizeSelection(){state.selection=state.selection.filter(k=>k.starts
 function undoProject(){flushEdit();const restored=history.undo();if(!restored)return;clearTimeout(pending);p=restored;layerUndo=null;state.tool='select';state.connectFrom=null;normalizeSelection();persist();render();notify('Отменено')}
 function redoProject(){flushEdit();const restored=history.redo();if(!restored)return;clearTimeout(pending);p=restored;layerUndo=null;normalizeSelection();persist();render();notify('Повторено')}
 function selectedEdges(){return state.selection.filter(v=>v.startsWith('edge:')).map(v=>v.slice(5))}
+function flushRefresh(){
+ if(!pending)return;
+ clearTimeout(pending);
+ pending=null;
+ refresh();
+}
 function editRoute(kind,ids=[],index,focus){
- flushEdit();clearTimeout(pending);
+ flushEdit();flushRefresh();
  if(document.querySelector('[data-invalid-draft]'))return notify('Сначала завершите ввод значения.');
  const before=clone(p),label={copy:'Параллельная ветка',turn:'Поворот трубы',case:'Футляры трубы'}[kind];
  const apply=({model,id,ratio})=>{
@@ -65,9 +72,30 @@ function finishConnection(a,b){
 function openTransform(){
  const e=edge();if(!e)return;flushEdit();const before=clone(p),res=resolveEdge(p,e),fixed=e.waypoints.some(v=>v.invert!==null),degree=bearing(res,'from');let proposal=null;
  $('modal-content').innerHTML=`<div class="modal-heading"><h2>Геометрия участка</h2><button id="close-modal" class="icon-button">×</button></div><p class="compact-note">Начальный колодец ${esc(res.from.name)} фиксирован. Конечный ${esc(res.to.name)} перемещается. Способ изменения границ зон выбирается ниже.</p><label>Длина в плане, м<input id="transform-length" type="number" min="0.01" step="any" value="${number(res.length)}"></label><label>Направление от оси X, °<input id="transform-bearing" type="number" step="any" value="${number(degree)}"></label><label>Границы зон<select id="transform-zones"><option value="proportional">Масштабировать с длиной</option><option value="fixed">Сохранить расстояния от начала</option></select></label><label>Высотные отметки<select id="transform-mode"><option value="levels">Сохранить отметки</option><option value="grade">Задать уклон</option></select></label><label id="transform-grade-field" hidden>Уклон, ‰<input id="transform-grade" type="number" step="any" value="${(res.portA.invert-res.portB.invert)/res.length*1000}"></label><label id="transform-fixed-field" class="check-field" hidden><input id="transform-fixed" type="checkbox">Разрешить замену фиксированных отметок промежуточных точек</label><div id="transform-preview" role="status"></div><button id="apply-transform" class="button orange-button">Применить</button>`;
- const preview=()=>{try{proposal=clone(before);const mode=$('transform-mode').value==='grade',length=Number($('transform-length').value),bearingValue=Number($('transform-bearing').value);if(!$('transform-length').value||!$('transform-bearing').value)throw Error('Заполните длину и направление.');$('transform-grade-field').hidden=!mode;$('transform-fixed-field').hidden=!mode||!fixed;if(mode&&!$('transform-grade').value)throw Error('Заполните уклон.');const affected=transformEdge(proposal,e.id,{...(Math.abs(length-res.length)>1e-6?{length}:{}),...(Math.abs(bearingValue-degree)>1e-6?{bearing:bearingValue}:{}),zoneMode:$('transform-zones').value,...(mode?{grade:Number($('transform-grade').value),replaceFixed:$('transform-fixed').checked}:{})});reconcileRectangularPorts(proposal,before);const r=calculateNetwork(proposal);$('transform-preview').textContent=(affected.length?'Также изменятся: '+affected.join(', ')+'. ':'Соседние участки не перемещаются. ')+(r.valid?'Выемка проекта: '+fmt(r.total.excavation,3)+' м³.':'Ошибки после изменения: '+r.errors.slice(0,2).join(' ')+' Изменение будет черновиком.');$('apply-transform').disabled=false}catch(error){proposal=null;$('transform-preview').textContent=error.message;$('apply-transform').disabled=true}};
+ const previewQueue=new CalculationQueue(),applyButton=$('apply-transform'),output=$('transform-preview');
+ let timer;
+ $('modal').addEventListener('close',()=>{clearTimeout(timer);previewQueue.close()},{once:true});
+ const preview=()=>{
+  clearTimeout(timer);
+  proposal=null;
+  applyButton.disabled=true;
+  try{
+   const candidate=clone(before);const mode=$('transform-mode').value==='grade',length=Number($('transform-length').value),bearingValue=Number($('transform-bearing').value);if(!$('transform-length').value||!$('transform-bearing').value)throw Error('Заполните длину и направление.');$('transform-grade-field').hidden=!mode;$('transform-fixed-field').hidden=!mode||!fixed;if(mode&&!$('transform-grade').value)throw Error('Заполните уклон.');const affected=transformEdge(candidate,e.id,{...(Math.abs(length-res.length)>1e-6?{length}:{}),...(Math.abs(bearingValue-degree)>1e-6?{bearing:bearingValue}:{}),zoneMode:$('transform-zones').value,...(mode?{grade:Number($('transform-grade').value),replaceFixed:$('transform-fixed').checked}:{})});reconcileRectangularPorts(candidate,before);
+   proposal=candidate;
+   output.textContent='Расчёт объёмов…';
+   const ready=r=>{
+    if(proposal!==candidate||!output.isConnected)return;
+    output.textContent=(affected.length?'Также изменятся: '+affected.join(', ')+'. ':'Соседние участки не перемещаются. ')+(r.valid?'Выемка проекта: '+fmt(r.total.excavation,3)+' м³.':'Ошибки после изменения: '+r.errors.slice(0,2).join(' ')+' Изменение будет черновиком.');
+    applyButton.disabled=false;
+   };
+   timer=setTimeout(()=>{
+    const r=previewQueue.request(candidate,ready);
+    if(r)ready(r);
+   },150);
+  }catch(error){output.textContent=error.message}
+ };
  for(const id of ['transform-length','transform-bearing','transform-zones','transform-mode','transform-grade','transform-fixed'])$(id).oninput=preview;
- $('close-modal').onclick=()=>{$('modal').close()};$('apply-transform').onclick=()=>{if(!proposal)return;p=proposal;recordChange(before,'Геометрия участка');$('modal').close();persist();render()};preview();$('modal').showModal();
+ $('close-modal').onclick=()=>{$('modal').close()};$('apply-transform').onclick=()=>{if(!proposal||applyButton.disabled)return;p=proposal;recordChange(before,'Геометрия участка');$('modal').close();persist();render()};preview();$('modal').showModal();
 }
 function initializeConstructor(){
  const group=document.createElement('div');group.className='group-selection-tools';group.innerHTML='<button id="group-select" aria-pressed="false" title="Выбор нескольких объектов щелчками и рамкой">▧ Группа</button><span id="selection-count" aria-live="polite"></span><button id="copy-group" hidden>Копировать ветку</button><button id="clear-selection" hidden title="Снять выделение">×</button>';$('tool-select').parentElement.after(group);
@@ -146,7 +174,7 @@ function renderCanvas(){
  try{
   validateProject(p);
   if(state.view!=='plan'){const problems=(result.issues||[]).filter(v=>v.severity==='error'&&v.code!=='rect-port-normal'&&v.tab!=='soils'&&v.kind===(isWell?'well':'edge')&&v.objectId===(isWell?w?.id:e?.id));if(problems.length)throw Error('Исправьте геометрию объекта — подробности в параметрах.')}
-  if(state.view==='plan'){const plan=drawPlan(p,result,state.scale==='network'?null:{kind:state.object==='well'?'well':'edge',id:state.object==='well'?state.wellId:state.edgeId,issueFocus:state.issueFocus},state.zoom,drag?.frame||planFrame);html=plan.html;const groupNodes=selectionNodes(p,state.selection);for(const e of p.edges.filter(e=>state.selection.includes(selectionKey('edge',e.id)))){const pts=[p.wells.find(w=>w.id===e.from.well),...e.waypoints,p.wells.find(w=>w.id===e.to.well)].map(v=>plan.project(v.x,v.y).join(',')).join(' ');html+=`<polyline points="${pts}" fill="none" stroke="#1689b9" stroke-width="3" stroke-dasharray="7 4" pointer-events="none"/>`}for(const w of p.wells.filter(w=>groupNodes.has(w.id))){const q=plan.project(w.x,w.y);html+=`<circle cx="${q[0]}" cy="${q[1]}" r="22" fill="none" stroke="#1689b9" stroke-width="2.5" stroke-dasharray="5 3" pointer-events="none"/>`}lastPlanHTML=html;planTransform=plan.unmap;planFrame=plan.frame;planProject=plan.project;caption='Колесо — масштаб к курсору; фон — перемещение. Координаты в метрах. Перемещение узла меняет длины связанных участков; отметки высоты сохраняются.'}
+  if(state.view==='plan'){const plan=drawPlan(p,movingGeometry()?{edges:{}}:result,state.scale==='network'?null:{kind:state.object==='well'?'well':'edge',id:state.object==='well'?state.wellId:state.edgeId,issueFocus:state.issueFocus},state.zoom,drag?.frame||planFrame);html=plan.html;const groupNodes=selectionNodes(p,state.selection);for(const e of p.edges.filter(e=>state.selection.includes(selectionKey('edge',e.id)))){const pts=[p.wells.find(w=>w.id===e.from.well),...e.waypoints,p.wells.find(w=>w.id===e.to.well)].map(v=>plan.project(v.x,v.y).join(',')).join(' ');html+=`<polyline points="${pts}" fill="none" stroke="#1689b9" stroke-width="3" stroke-dasharray="7 4" pointer-events="none"/>`}for(const w of p.wells.filter(w=>groupNodes.has(w.id))){const q=plan.project(w.x,w.y);html+=`<circle cx="${q[0]}" cy="${q[1]}" r="22" fill="none" stroke="#1689b9" stroke-width="2.5" stroke-dasharray="5 3" pointer-events="none"/>`}lastPlanHTML=html;planTransform=plan.unmap;planFrame=plan.frame;planProject=plan.project;caption='Колесо — масштаб к курсору; фон — перемещение. Координаты в метрах. Перемещение узла меняет длины связанных участков; отметки высоты сохраняются.'}
   else if(isWell&&w&&isPhysicalWell(w)&&state.view==='3d'){html=drawWell(p,w,{yaw:state.yaw,pitch:state.pitch,showSoils:state.showSoils,zoom:state.zoom3d,panX:state.pan3dX,panY:state.pan3dY},state.view==='plan');caption='Вращайте мышью или ползунками. Цветные полосы — грунты котлована; оранжевым показаны подключения.'}
   else if(linked){renderLinked();caption='Оранжевые маркеры связывают одну точку на плане, профиле и сечении. Выбирайте точку щелчком по плану или профилю, ползунком или расстоянием в метрах.'}
   else if(e){const res=result.edges[e.id]?.res;if(!res)throw Error('Проверьте связи участка.');html=state.view==='profile'?drawProfile(p,e,res,state.showSoils,state.ratio):state.view==='section'?drawSection(p,e,res,state.ratio,state.showSoils):drawEdge3d(p,e,res,{yaw:state.yaw,pitch:state.pitch,showSoils:state.showSoils,ratio:state.ratio,zoom:state.zoom3d,panX:state.pan3dX,panY:state.pan3dY});$('station-value').textContent=fmt(state.ratio*res.length)+' м';caption=state.view==='3d'?'Вращение мышью: влево/вправо — поворот, вверх/вниз — наклон. Колесо — масштаб, Shift + перетаскивание — сдвиг. Продольная длина условная.':state.view==='profile'?'Сплошная линия — поверхность; пунктир — дно траншеи; оранжевым — труба. Высоты имеют отдельный масштаб.':'Сечение по вертикальной плоскости. Грунты показаны по заданным границам; привозные материалы выделены отдельно.'}
@@ -154,8 +182,25 @@ function renderCanvas(){
  $('network-scene').innerHTML=html;$('network-scene').setAttribute('aria-label',$('canvas-title').textContent+' · '+state.view);$('canvas-caption').textContent=caption;renderSoilSummary();$('bedding-shortcut').hidden=true;renderBuilderState();
 }
 function selectedResult(){return state.resultsScope==='project'||state.scale==='network'?{r:result.total,errors:result.errors,label:'Весь проект'}:state.scale==='object'&&state.object==='well'&&isPhysicalWell(well())?{r:result.wells[state.wellId],errors:result.wells[state.wellId]?.errors||[],label:well()?.name}:{r:result.edges[state.edgeId],errors:result.edges[state.edgeId]?.errors||[],label:edge()?.name}}
+function renderReport(){
+ $('sections-report').innerHTML=result.pending?'<p role="status">Расчёт объёмов…</p>':reportTable(p,result,state.scale!=='network'&&!(state.scale==='object'&&state.object==='well')?state.edgeId:null);
+}
+function showPendingVolumes(message){
+ $('data-status').textContent=message;
+ $('data-status').classList.remove('invalid');
+ $('joint-info').hidden=true;
+ $('volume-details').replaceChildren();
+ $('volume-cards').innerHTML='<article class="volume-card orange"><span>Выемка грунта</span><strong>— <small>м³</small></strong></article><article class="volume-card dark"><span>Обратная засыпка</span><strong>— <small>м³</small></strong></article>';
+}
 function renderResults(){
- $('sections-report').innerHTML=reportTable(p,result,state.scale!=='network'&&!(state.scale==='object'&&state.object==='well')?state.edgeId:null);
+ if(state.page==='report')renderReport();
+ if(result.pending){
+  showPendingVolumes('Расчёт объёмов…');
+  $('diagnostics').replaceChildren();
+  $('results-scope').querySelector('[value="selection"]').disabled=state.scale==='network';
+  $('results-scope').value=state.scale==='network'?'project':state.resultsScope;
+  return;
+ }
  const {r,errors,label}=selectedResult(),valid=r&&!errors.length&&p.wells.length>0;$('results-scope').querySelector('[value="selection"]').disabled=state.scale==='network';$('results-scope').value=state.scale==='network'?'project':state.resultsScope;$('data-status').textContent=!p.wells.length?'Добавьте трубу или колодец':valid?(result.valid?'Предварительный расчёт':'Есть замечания по проекту'):'Нужны исходные данные';$('data-status').classList.toggle('invalid',p.wells.length>0&&(!valid||!result.valid));const checks=uniqueIssues(result.issues||[]),missing=checks.filter(isSoilCoverage),inputErrors=checks.filter(v=>v.severity==='error'&&!isCalculationLimit(v));if(missing.length)$('data-status').textContent='Заполните грунты · '+missing.length;else if(!inputErrors.length&&checks.some(isCalculationLimit))$('data-status').textContent='Общая выемка пока не рассчитывается';$('data-status').classList.toggle('invalid',inputErrors.length>0);if(result.preview)$('data-status').textContent='Предпросмотр · отпустите для точного расчёта';
  const shared=state.scale!=='network'&&state.object!=='well'?result.edges[state.edgeId]?.sharedExcavation||0:0;const jointVolume=(result.joints||[]).reduce((n,v)=>n+v.excavation,0);$('volume-cards').innerHTML=`<article class="volume-card orange"><span>Выемка грунта</span><strong>${valid?fmt(r.excavation,3):'—'} <small>м³</small></strong><p>${esc(label||'')}${shared?' · без общей части стыков':''}</p></article><article class="volume-card dark"><span>Обратная засыпка</span><strong>${valid?fmt(r.backfill,3):'—'} <small>м³</small></strong><p>После вычета конструкций и материалов</p></article>`;
  const joinButton=$('joint-info');joinButton.hidden=!(result.joints||[]).length;joinButton.textContent='Стыки: '+(result.joints||[]).length;joinButton.title='Общая выемка '+fmt(jointVolume,3)+' м³ учтена один раз в ведомости.'+(shared?' Для выбранного участка общая часть показана отдельно.':'');const issuesOpen=$('diagnostics').querySelector('details')?.open||false;$('diagnostics').innerHTML=diagnosticsHTML(p,result.issues||[]);const issueDetails=$('diagnostics').querySelector('details');if(issueDetails)issueDetails.open=issuesOpen;
@@ -166,6 +211,13 @@ function renderValidation(){
  const all=uniqueIssues(result.issues||[]),issues=all.filter(v=>v.kind===kind&&v.objectId===id||v.related?.includes(id)),errors=issues.filter(v=>v.severity==='error'&&!isCalculationLimit(v)&&!isSoilCoverage(v)),limits=issues.filter(isCalculationLimit),warnings=issues.filter(v=>v.severity==='warning');
  $('object-validation').innerHTML=state.scale==='network'?'':soilTasksHTML(p,issues.filter(v=>v.kind===kind&&v.objectId===id))+errors.slice(0,2).map(v=>v.code==='rect-port-normal'?portIssueCard(v):issueButton(p,v)).join('')+(errors.length>2?`<details><summary>Другие ошибки: ${errors.length-2}</summary>${errors.slice(2).map(v=>issueButton(p,v)).join('')}</details>`:'')+(limits.length?`<details class="calculation-limits"><summary>Ограничение расчёта · ${limits.length}</summary>${limits.map(v=>issueButton(p,v)).join('')}</details>`:'')+(warnings.length?`<details><summary>Замечания: ${warnings.length}</summary>${warnings.map(v=>issueButton(p,v)).join('')}</details>`:'');
  markValidationFields($('inspector'),p,state,result.issues||[]);
+ const guidance=$('inspector').querySelector('.soil-guidance');
+ if(guidance){
+  const issue=result.issues.find(v=>isSoilCoverage(v)&&v.kind===kind&&v.objectId===id);
+  const required=issue&&soilRequirement(p,issue);
+  guidance.hidden=!required;
+  if(required)guidance.querySelector('strong').textContent='Нужны грунты до '+fmt(required.depth)+' м';
+ }
  const e=edge(),res=e&&result.edges[e.id]?.res,s=e?.sections[state.section],node=$('section-relationships');
  if(node&&res&&s){const a=crossSection(e,res,s,s.a*res.length),b=crossSection(e,res,s,s.b*res.length);node.textContent=s.method==='trench'?'Поверху: '+fmt(a.top)+' → '+fmt(b.top)+' м · глубина: '+fmt(a.depth)+' → '+fmt(b.depth)+' м':''}
  const grade=$('inspector').querySelector('[data-derived="grade"]');if(grade&&res)grade.textContent=fmt(res.length)+' м / '+fmt((res.portA.invert-res.portB.invert)/res.length*1000,2)+' ‰';
@@ -180,7 +232,7 @@ function renderInspectorContent(){
  if(state.scale!=='network'&&state.inspectorTab==='soils'&&target){
   $('inspector-title').textContent=target.name;$('inspector-kind').textContent='СЛОИ ГРУНТА';
   const path=isWell?'wells.'+wi()+'.layers':'edges.'+ei()+'.layers';
-  const coverage=(result.issues||[]).find(v=>isSoilCoverage(v)&&v.kind===(isWell?'well':'edge')&&v.objectId===target.id),required=coverage&&soilRequirement(p,coverage);$('inspector').innerHTML=(required?`<div class="soil-guidance"><strong>Нужны грунты до ${fmt(required.depth)} м</strong><p>Добавьте слои: выберите грунт и задайте толщину по вашим исходным данным.</p></div>`:'')+layersEditor(target.layers,path,isWell)+(isWell?'':'<div class="soil-view-actions"><button data-action="view" data-id="section">Показать сечение</button><button data-action="view" data-id="profile">Показать профиль</button></div>');return;
+  $('inspector').innerHTML='<div class="soil-guidance" hidden><strong></strong><p>Добавьте слои и задайте толщину по данным геологии.</p></div>'+layersEditor(target.layers,path,isWell)+(isWell?'':'<div class="soil-view-actions"><button data-action="view" data-id="section">Показать сечение</button><button data-action="view" data-id="profile">Показать профиль</button></div>');return;
  }
  if(state.scale==='network'){$('inspector-title').textContent='Свойства';$('inspector-kind').textContent='';$('inspector-tabs').innerHTML='';$('inspector').innerHTML='<p class="empty-properties">Выберите элемент на плане или поставьте колодец.</p>';return}
  if(state.scale==='object'&&state.object==='well'){renderWellInspector();return}
@@ -200,7 +252,7 @@ function beddingDetail(e,res,s){
 }
 const taskCard=(title,body)=>`<section class="task-card"><h3>${title}</h3>${body}</section>`;
 function backfillControls(target,base){return select('Чем засыпать',base+'.backfillSource',target.backfillSource||'excavated',[['excavated','Вынутый грунт'],['imported','Привозной материал']])+(target.backfillSource==='imported'?field('Материал засыпки',base+'.backfillMaterial',target.backfillMaterial||'Песок',{type:'text',hint:'Например: песок или песчано-гравийная смесь.'}):'')}
-function fillTotals(r,valid){const n=v=>valid?fmt(v,2):'—';return `<section class="fill-totals" aria-label="Объёмы засыпки"><h3>Потребуется для засыпки</h3><dl><div><dt>Всего заполнения</dt><dd>${n((r?.backfill||0)+(r?.fill||0))} м³</dd></div><div><dt>Из вынутого грунта</dt><dd>${n(r?.nativeBackfill)} м³</dd></div><div><dt>Привозной материал</dt><dd>${n((r?.fill||0)+(r?.importedBackfill||0))} м³<small>${r?.pad!==undefined?'с подготовкой':'с подушкой и обсыпкой'}</small></dd></div></dl><p>В общих стыках объёмы показаны отдельно в ведомости.</p></section>`}
+function fillTotals(r,valid){const n=v=>valid&&!result.pending?fmt(v,2):'—';return `<section class="fill-totals" aria-label="Объёмы засыпки"><h3>Потребуется для засыпки</h3><dl><div><dt>Всего заполнения</dt><dd>${n((r?.backfill||0)+(r?.fill||0))} м³</dd></div><div><dt>Из вынутого грунта</dt><dd>${n(r?.nativeBackfill)} м³</dd></div><div><dt>Привозной материал</dt><dd>${n((r?.fill||0)+(r?.importedBackfill||0))} м³<small>${r?.pad!==undefined?'с подготовкой':'с подушкой и обсыпкой'}</small></dd></div></dl><p>В общих стыках объёмы показаны отдельно в ведомости.</p></section>`}
 function fillSketch(well=false){return `<div class="fill-sketch" role="img" aria-label="Зоны обратной засыпки: подушка, обсыпка и оставшаяся засыпка"><svg viewBox="0 0 320 160"><path d="M25 15L110 145H210L295 15Z" fill="#dfd0b5" stroke="#9faeae"/><path d="M90 114L110 145H210L230 114Z" fill="#dbb56c"/>${well?'<rect x="125" y="35" width="70" height="97" fill="#f6f8fa" stroke="#5b788c" stroke-width="2"/><rect x="145" y="15" width="30" height="25" fill="#f6f8fa" stroke="#5b788c"/>':'<path d="M72 88L105 136H215L248 88Z" fill="#f4e5bd"/><circle cx="160" cy="113" r="20" fill="#f96a22" stroke="#375269" stroke-width="3"/>'}<text x="160" y="${well?65:48}" text-anchor="middle" fill="${well?'#375269':'#6c5d42'}" font-size="13">${well?'Колодец':'3 · Засыпка'}</text><text x="${well?260:260}" y="105" text-anchor="middle" fill="#6c5d42" font-size="12">${well?'Засыпка':'2'}</text><text x="160" y="155" text-anchor="middle" font-size="12" fill="#92651e">1 · Подушка</text></svg></div>`}
 function renderBeddingInspector(){
  const e=edge(),res=e&&result.edges[e.id]?.res;if(!e||!res)return;const i=Math.min(state.section,e.sections.length-1),s=e.sections[i],base='edges.'+ei()+'.sections.'+i,r=result.edges[e.id];
@@ -253,9 +305,29 @@ function routeActions(e,res){
  (ranges.length?`<button class="case-summary" data-action="casings">${casingDiagram(ranges,res.length)}${ranges.map(r=>`<span>${meters(r.start)} – ${meters(r.end)} <b>Ø ${number(r.diameter).toLocaleString('ru-RU')} × ${number(r.wall).toLocaleString('ru-RU')} мм</b></span>`).join('')}</button>`:'')+
  (parts.length>1?`<div class="route-legs"><div class="legs-title">Отрезки в плане <button data-action="straighten-pipe">Выпрямить</button></div>${parts.map((v,j)=>`<div><span>${j+1} · ${meters(v.length)}</span>${j?`<button data-action="edit-turn" data-index="${j-1}">${v.turn>0?'↶ Влево':v.turn<0?'↷ Вправо':'Прямо'} ${fmt(Math.abs(v.turn),1)}°</button>`:'<small>Начало</small>'}</div>`).join('')}</div>`:'');
 }
-function calculate(options={}){try{result=calculateNetwork(p,options)}catch(error){result={wells:{},edges:{},total:{},errors:[error.message],issues:[{kind:'network',objectId:p.id,code:'calculation',severity:'error',message:'Проверьте исходные данные: '+error.message,paths:[],tab:'geometry'}],warnings:[],valid:false};notify('Ошибка исходных данных: '+error.message)}}
+const calculations=new CalculationQueue();
+function calculate(){
+ result=calculations.request(p,finishCalculation)??pendingGeometry(p);
+}
+function finishCalculation(value,key){
+ // A number can already be changing while its input debounce is running.
+ if(key!==calculationKey(p)||movingGeometry())return;
+ result=value;
+ // Never rebuild the input form here: the user may be typing in it.
+ for(const item of $('tree').querySelectorAll('.tree-item')){
+  const row=(item.dataset.action==='well'?result.wells:result.edges)[item.dataset.id];
+  const dot=item.querySelector('.error-dot');
+  if(!row?.errors.length)dot?.remove();
+  else if(!dot)item.insertAdjacentHTML('beforeend','<i class="error-dot"></i>');
+ }
+ if(state.view==='plan'||state.view==='linked'||result.errors.length)renderCanvas();
+ else renderSoilSummary();
+ renderResults();
+ renderBeddingMetrics();
+ renderValidation();
+}
 function render(){$('reference-source').hidden=!referenceExample||p.id!=='kulko-d13-reference';calculate();syncStationSection();$('project-name').value=p.name;$('project-notes').textContent=p.notes||'Параметры проекта заданы пользователем.';renderTree();renderCanvas();renderResults();renderInspector()}
-function refresh(){calculate();syncStationSection();const tools=$('route-actions'),geometry=result.edges[edge()?.id]?.res;if(tools&&geometry)tools.innerHTML=routeActions(edge(),geometry);renderTree();renderCanvas();renderResults();const w=well(),e=edge();if(w){const parts=$('inspector').querySelector('[data-derived="well-parts"]');if(parts){const g=wellGeometry(w,p);parts.textContent=fmt(g.workingHeight)+' / '+fmt(g.neckHeight)+' м'}const v=$('inspector').querySelector('[data-derived="pit-depth"]');if(v)v.textContent=fmt(wellGeometry(w).depth)+' м'}if(e&&result.edges[e.id]?.res){const res=result.edges[e.id].res;const v=$('inspector').querySelector('[data-derived="length"]');if(v)v.textContent=fmt(res.length)+' / '+fmt(res.actualLength,3)+' м';const section=e.sections[state.section];if(section){const c=crossSection(e,res,section,(section.a+section.b)/2*res.length),node=$('inspector').querySelector('[data-derived="section"]');if(node)node.textContent=fmt(c.top)+' / '+fmt(c.depth)+' м'}}syncInputs();syncLayerDepths();renderBeddingMetrics();highlightParameterSketches();renderValidation();persist()}
+function refresh(){clearTimeout(pending);pending=null;calculate();syncStationSection();const tools=$('route-actions'),geometry=result.edges[edge()?.id]?.res;if(tools&&geometry)tools.innerHTML=routeActions(edge(),geometry);renderTree();renderCanvas();renderResults();const w=well(),e=edge();if(w){const parts=$('inspector').querySelector('[data-derived="well-parts"]');if(parts){const g=wellGeometry(w,p);parts.textContent=fmt(g.workingHeight)+' / '+fmt(g.neckHeight)+' м'}const v=$('inspector').querySelector('[data-derived="pit-depth"]');if(v)v.textContent=fmt(wellGeometry(w).depth)+' м'}if(e&&result.edges[e.id]?.res){const res=result.edges[e.id].res;const v=$('inspector').querySelector('[data-derived="length"]');if(v)v.textContent=fmt(res.length)+' / '+fmt(res.actualLength,3)+' м';const section=e.sections[state.section];if(section){const c=crossSection(e,res,section,(section.a+section.b)/2*res.length),node=$('inspector').querySelector('[data-derived="section"]');if(node)node.textContent=fmt(c.top)+' / '+fmt(c.depth)+' м'}}syncInputs();syncLayerDepths();renderBeddingMetrics();highlightParameterSketches();renderValidation();persist()}
 function syncInputs(){
  for(const node of $('inspector').querySelectorAll('[data-path]')){
   if(node===document.activeElement)continue;let value=p;
@@ -298,7 +370,7 @@ function inputChanged(ev){
  if(command==='boundary'&&edge()){const i=Number(node.dataset.index),res=resolveEdge(p,edge()),ratio=val/res.length,part=node.dataset.part;edge().sections[i][part]=ratio;if(part==='a'&&i>0)edge().sections[i-1].b=ratio;if(part==='b'&&i<edge().sections.length-1)edge().sections[i+1].a=ratio}
  if(path&&/^wells\.\d+\.(x|y)$/.test(path)&&editSession?.before){try{preserveWallConnections(p,editSession.before,[p.wells[Number(path.split('.')[1])].id])}catch(error){p=clone(editSession.before);notify(error.message);render();return}}if(path&&/\.(x|y|rotation|rotationMode|shape)$/.test(path)||command==='well-direction')reconcileRectangularPorts(p,editSession?.before);clearTimeout(pending);pending=setTimeout(()=>{refresh();if(node.tagName==='SELECT'||node.type==='checkbox'||path?.endsWith('.casing')||command==='boundary'){flushEdit();renderInspector()}},160);
 }
-$('inspector').addEventListener('input',ev=>{if(ev.target.dataset.command!=='rect-wall')inputChanged(ev)});$('inspector').addEventListener('change',ev=>{const node=ev.target;if(node.dataset.command!=='rect-wall')return;flushEdit();const before=clone(p);try{const affected=setRectangularPortWall(p,node.dataset.part,node.dataset.index,Number(node.value));recordChange(before,'Стена выхода трубы');persist();render();if(affected.length)notify('Также изменились: '+affected.join(', '))}catch(error){p=before;notify(error.message)}});$('inspector').addEventListener('change',ev=>{if(ev.target.tagName==='SELECT'&&ev.target.dataset.command!=='rect-wall'){inputChanged(ev);clearTimeout(pending);refresh();flushEdit();renderInspector()}});
+$('inspector').addEventListener('input',ev=>{if(ev.target.tagName!=='SELECT'&&ev.target.dataset.command!=='rect-wall')inputChanged(ev)});$('inspector').addEventListener('change',ev=>{const node=ev.target;if(node.dataset.command!=='rect-wall')return;flushEdit();const before=clone(p);try{const affected=setRectangularPortWall(p,node.dataset.part,node.dataset.index,Number(node.value));recordChange(before,'Стена выхода трубы');persist();render();if(affected.length)notify('Также изменились: '+affected.join(', '))}catch(error){p=before;notify(error.message)}});$('inspector').addEventListener('change',ev=>{if(ev.target.tagName==='SELECT'&&ev.target.dataset.command!=='rect-wall'){inputChanged(ev);clearTimeout(pending);refresh();flushEdit();renderInspector()}});
 function commitPipeLength(node){if(!['pipe-length','pipe-exit'].includes(node.dataset.command)||!node.dataset.invalidDraft)return;flushEdit();const before=clone(p);try{const value=node.value===''?NaN:Number(node.value),affected=node.dataset.command==='pipe-exit'?setPipeExitAngle(p,node.dataset.part,node.dataset.index,value):setPipeLength(p,edge().id,value);reconcileRectangularPorts(p,before);delete node.dataset.invalidDraft;node.removeAttribute('aria-invalid');recordChange(before,node.dataset.command==='pipe-exit'?'Угол выхода трубы':'Длина трубы');persist();render();if(affected?.length)notify('Также изменились: '+affected.join(', '))}catch(error){p=before;node.dataset.invalidDraft='true';node.setAttribute('aria-invalid','true');notify(error.message)}}
 $('inspector').addEventListener('change',ev=>commitPipeLength(ev.target));
 $('inspector').addEventListener('focusout',ev=>commitPipeLength(ev.target));
@@ -315,7 +387,7 @@ function openLayers(){state.inspectorOpen=true;
  state.inspectorTab='soils';state.showSoils=true;render();$('inspector').scrollTop=0;
 }
 function renderSoilSummary(){
- const selected=selectedResult(),r=selected.r,valid=r&&!selected.errors.length;
+ const selected=selectedResult(),r=selected.r,valid=!result.pending&&r&&!selected.errors.length;
  const soils=p.soils.filter(s=>(r?.soils?.[s.id]||0)>1e-8);
  $('soil-summary').innerHTML=`<div class="soil-summary-heading"><h2>Слои грунта · ${esc(selected.label||'проект')}</h2><button data-action="edit-layers">Настроить слои ↗</button></div><div class="soil-cards">${(soils.length?soils:p.soils).map(s=>`<button data-action="edit-layers" class="soil-card"><i style="background:${s.color}"></i><span>${esc(s.name)}<small>${esc(s.group)} группа разработки</small></span><strong>${valid?fmt(r.soils?.[s.id]||0,3):'—'} м³</strong></button>`).join('')}</div><p>${state.scale==='network'?'На общем плане показана сеть. Для границ слоёв откройте участок — «Сечение» или «Объём».':'Цвета и штриховка на схеме соответствуют грунтам. Глубины границ доступны во вкладке «Слои грунта» справа.'}</p>`;
 }
@@ -405,14 +477,41 @@ $('add-edge').onclick=()=>setTool('pipe');
 $('soil-catalog').onclick=()=>{
  function catalog(){ $('modal-content').innerHTML=`<div class="modal-heading"><h2>Грунты проекта</h2><button id="close-modal" class="icon-button">×</button></div><p class="input-hint">Название, группа разработки и цвет общие для всех слоёв. Группа не определяет угол откоса автоматически.</p>${p.soils.map((s,i)=>`<div class="catalog-row">${field('Название грунта',`soils.${i}.name`,s.name,{type:'text'})}<div class="two">${select('Группа',`soils.${i}.group`,s.group,['I','II','III','IV','V','VI'].map(v=>[v,v]))}<label>Цвет<input type="color" data-path="soils.${i}.color" value="${s.color}"></label></div></div>`).join('')}<button id="add-soil" class="inline-add">+ Вид грунта</button>`;$('close-modal').onclick=()=>{$('modal').close();persist();render()};$('add-soil').onclick=()=>{flushEdit();const before=clone(p);p.soils.push({id:uid(),name:'Новый грунт',group:'II',color:'#c4b595'});recordChange(before,'Добавить грунт');catalog()}}
  catalog();$('modal').showModal();
-};$('modal-content').addEventListener('input',ev=>{if(ev.target.dataset.path){pathSet(ev.target.dataset.path,ev.target.value);persist();refresh()}});
+};$('modal-content').addEventListener('input',ev=>{if(ev.target.dataset.path){pathSet(ev.target.dataset.path,ev.target.value);persist();clearTimeout(pending);pending=setTimeout(refresh,160)}});
 $('new-project').onclick=()=>{if(!confirm('Создать пустой проект? Сохраните текущий проект в JSON, если он нужен.'))return;flushEdit();const before=clone(p);p={version:VERSION,id:uid(),name:'Новая трасса',notes:'Предварительная модель. Конструкции новых объектов требуют проверки. Геология задаётся пользователем.',soils:[],wells:[],edges:[]};state.edgeId=null;state.wellId=null;state.scale='network';state.view='plan';state.tool='well';state.connectFrom=null;planFrame=null;recordChange(before,'Новый проект');persist();render()};
 function download(name,content){const url=URL.createObjectURL(new Blob([content],{type:'application/json'})),link=document.createElement('a');link.href=url;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
 $('save-file').onclick=()=>{try{validateProject(p);download('kdfp-network.json',JSON.stringify(p,null,2));notify('Проект сохранён в JSON. В файле — геометрия, подключения, отрезки и грунты.')}catch(e){notify('Не удалось сохранить файл: '+e.message)}};
 $('open-file').onchange=async ev=>{const file=ev.target.files[0];if(!file)return;try{if(file.size>8e6)throw Error('Файл больше 8 МБ.');const incoming=validateProject(JSON.parse(await file.text()));if(!confirm('Открыть проект «'+incoming.name+'» вместо текущего?'))return;flushEdit();const before=clone(p);p=incoming;recordChange(before,'Открыть проект');planFrame=null;if(removed){history.record(beforeCleanup,p,'Убрать автоматические изгибы');setTimeout(()=>{persist();notify('Автоматические изгибы убраны. Точки, заданные вручную, сохранены.')},0)}state.selection=[];state.groupMode=false;state.issueFocus=null;state.edgeId=p.edges[0]?.id;state.wellId=p.wells[0]?.id;state.scale='network';state.view='plan';state.section=0;persist();render();notify('Проект открыт.')}catch(error){notify('Файл не открыт: '+error.message)}finally{ev.target.value=''}};
 $('toggle-help').onclick=ev=>{const active=document.body.classList.toggle('show-help');ev.currentTarget.setAttribute('aria-pressed',String(active))};
-$('print-project').onclick=()=>window.print();
+$('print-project').onclick=()=>{
+ flushRefresh();
+ if(result.pending||movingGeometry())return notify('Подождите завершения расчёта перед печатью.');
+ window.print();
+};
+window.addEventListener('beforeprint',()=>{
+ // Browser keyboard printing cannot wait for an async callback.
+ flushRefresh();
+ if(result.pending||movingGeometry()){
+  try{result=calculateNetwork(p);renderResults()}catch{return $('sections-report').textContent='Расчёт недоступен. Проверьте параметры.'}
+ }
+ renderReport();
+});
 let drag=null;
+function movingGeometry(){
+ return drag?.moved&&['node','point','rotate','zero','group'].includes(drag.kind);
+}
+let dragFrame=null;
+function previewMove(){
+ if(!drag.preview){
+  drag.preview=true;
+  showPendingVolumes('Объёмы обновятся после перемещения');
+ }
+ if(dragFrame!==null)return;
+ dragFrame=requestAnimationFrame(()=>{
+  dragFrame=null;
+  if(drag?.preview)renderCanvas();
+ });
+}
 function svgPoint(event,svg=$('network-scene')){const rect=svg.getBoundingClientRect();const scale=Math.min(rect.width/900,rect.height/520),left=rect.left+(rect.width-900*scale)/2,top=rect.top+(rect.height-520*scale)/2;return [(event.clientX-left)/scale,(event.clientY-top)/scale]}
 function selectLinkedPoint(ev){
  const e=edge(),res=e&&result.edges[e.id]?.res;if(!res||ev.button>0)return;ev.preventDefault();
@@ -456,13 +555,13 @@ $('network-scene').onpointermove=ev=>{
  if(drag.kind==='pan3d'){const point=svgPoint(ev);if(Math.hypot(point[0]-drag.x,point[1]-drag.y)>3)drag.moved=true;state.pan3dX=drag.panX+point[0]-drag.x;state.pan3dY=drag.panY+point[1]-drag.y;renderCanvas();return}
  if(Math.hypot(ev.clientX-drag.x,ev.clientY-drag.y)<4&&!drag.moved)return;drag.moved=true;
  if(drag.kind==='box'){const end=planTransform(svgPoint(ev));state.selection=[...new Set([...drag.base,...selectionInBox(p,drag.start,end)])];renderCanvas();renderBuilderState();const a=planProject(...drag.start),b=svgPoint(ev);$('network-scene').insertAdjacentHTML('beforeend',`<rect x="${Math.min(a[0],b[0])}" y="${Math.min(a[1],b[1])}" width="${Math.abs(a[0]-b[0])}" height="${Math.abs(a[1]-b[1])}" fill="#1689b920" stroke="#1689b9" stroke-dasharray="5 3" pointer-events="none"/>`);return}
- if(drag.kind==='group'){const q=planTransform(svgPoint(ev));state.selection=drag.keys;const last=clone(p);try{translateSelection(p,drag.before,drag.keys,Math.round((q[0]-drag.start[0])*100)/100,Math.round((q[1]-drag.start[1])*100)/100);drag.wallMoved=preserveWallConnections(p,drag.before,selectionNodes(p,drag.keys))}catch(error){p=last;notify(error.message);return}calculate({step:.4,crossSamples:32,preview:true});renderCanvas();renderResults();return}
+ if(drag.kind==='group'){const q=planTransform(svgPoint(ev));state.selection=drag.keys;const last=clone(p);try{translateSelection(p,drag.before,drag.keys,Math.round((q[0]-drag.start[0])*100)/100,Math.round((q[1]-drag.start[1])*100)/100);drag.wallMoved=preserveWallConnections(p,drag.before,selectionNodes(p,drag.keys))}catch(error){p=last;notify(error.message);return}previewMove();return}
  if(drag.kind==='camera'){state.yaw=((drag.yaw+(ev.clientX-drag.x)*.45+540)%360)-180;state.pitch=Math.max(10,Math.min(80,drag.pitch-(ev.clientY-drag.y)*.35));renderCanvas();return}
  if(drag.kind==='pan'){const rect=$('network-scene').getBoundingClientRect(),scale=Math.min(rect.width/900,rect.height/520),dx=(ev.clientX-drag.x)/scale/state.zoom,dy=(ev.clientY-drag.y)/scale/state.zoom,f=drag.frame;planFrame={scale:f.scale,map:v=>{const q=f.map(v);return[q[0]+dx,q[1]+dy]},unmap:v=>f.unmap([v[0]-dx,v[1]-dy])};const old=drag.frame;drag.frame=planFrame;renderCanvas();drag.frame=old;return}
- if(!planTransform)return;const [x,y]=planTransform(svgPoint(ev));if(['rotate','zero'].includes(drag.kind)){const w=p.wells.find(w=>w.id===drag.id),angle=Math.atan2(y-w.y,x-w.x)*180/Math.PI;if(drag.kind==='zero'){const old=nodeAngle(p,w);w.zeroAngle=normalizeAngle(angle);if(w.rotationMode!=='pipe')w.rotation=normalizeAngle(old-angle)}else{rotateWellTo(p,w,angle)}calculate();renderCanvas();return}const target=drag.kind==='node'?p.wells.find(w=>w.id===drag.id):p.edges.find(e=>e.id===drag.edge)?.waypoints.find(v=>v.id===drag.id);if(!target)return;const last=clone(p);target.x=Math.round(x*100)/100;target.y=Math.round(y*100)/100;if(drag.kind==='node'){try{drag.wallMoved=preserveWallConnections(p,drag.before,[drag.id])}catch(error){p=last;notify(error.message);return}}reconcileRectangularPorts(p,drag.before);calculate({step:.4,crossSamples:32,preview:true});renderCanvas();renderResults();$('tool-hint').textContent='Перемещение · отпустите для применения · Esc — отмена';
+ if(!planTransform)return;const [x,y]=planTransform(svgPoint(ev));if(['rotate','zero'].includes(drag.kind)){const w=p.wells.find(w=>w.id===drag.id),angle=Math.atan2(y-w.y,x-w.x)*180/Math.PI;if(drag.kind==='zero'){const old=nodeAngle(p,w);w.zeroAngle=normalizeAngle(angle);if(w.rotationMode!=='pipe')w.rotation=normalizeAngle(old-angle)}else{rotateWellTo(p,w,angle)}previewMove();return}const target=drag.kind==='node'?p.wells.find(w=>w.id===drag.id):p.edges.find(e=>e.id===drag.edge)?.waypoints.find(v=>v.id===drag.id);if(!target)return;const last=clone(p);target.x=Math.round(x*100)/100;target.y=Math.round(y*100)/100;if(drag.kind==='node'){try{drag.wallMoved=preserveWallConnections(p,drag.before,[drag.id])}catch(error){p=last;notify(error.message);return}}reconcileRectangularPorts(p,drag.before);previewMove();$('tool-hint').textContent='Перемещение · отпустите для применения · Esc — отмена';
 };
 $('network-scene').onpointerup=ev=>{
- if(drag){const d=drag;drag=null;if(d.kind==='box'){renderCanvas();renderBuilderState();return}if(d.kind==='group'){if(d.moved){recordChange(d.before,'Перемещение группы');persist();render();const affected=p.edges.filter(e=>selectionNodes(p,d.keys).has(e.from.well)!==selectionNodes(p,d.keys).has(e.to.well));if(d.wallMoved?.length)notify('Выходы 90° сохранены. Подстроены свободные концы: '+d.wallMoved.join(', '));else if(affected.length)notify('Группа перемещена. Проверьте соседние трубы: '+affected.map(e=>e.name).join(', '))}else if(d.singleEdge)showEdge(d.singleEdge);else{renderCanvas();renderBuilderState()}return}if(['rotate','zero'].includes(d.kind)){if(d.moved){recordChange(d.before,'Поворот колодца');persist()}render();return}if(d.kind==='node'||d.kind==='point'){if(d.moved){recordChange(d.before,'Перемещение '+(d.kind==='node'?'колодца':'вершины'));persist();render();if(d.wallMoved?.length)notify('Выходы 90° сохранены. Подстроены свободные концы: '+d.wallMoved.join(', '))}else if(d.kind==='node')showWell(d.id);else {state.inspectorTab='geometry';showEdge(d.edge);const i=edge().waypoints.findIndex(v=>v.id===d.id);if(i>=0)editRoute('turn',[],i)}return}if(d.moved)return;if(d.kind==='camera'&&d.hit){showEdge(d.hit.pipe||d.hit.edge);return}}
+ if(drag){const d=drag;drag=null;if(d.kind==='box'){renderCanvas();renderBuilderState();return}if(d.kind==='group'){if(d.moved){recordChange(d.before,'Перемещение группы');persist();render();const selected=selectionNodes(p,d.keys),affected=p.edges.filter(e=>selected.has(e.from.well)!==selected.has(e.to.well));if(d.wallMoved?.length)notify('Выходы 90° сохранены. Подстроены свободные концы: '+d.wallMoved.join(', '));else if(affected.length)notify('Группа перемещена. Проверьте соседние трубы: '+affected.map(e=>e.name).join(', '))}else if(d.singleEdge)showEdge(d.singleEdge);else{renderCanvas();renderBuilderState()}return}if(['rotate','zero'].includes(d.kind)){if(d.moved){recordChange(d.before,'Поворот колодца');persist()}render();return}if(d.kind==='node'||d.kind==='point'){if(d.moved){recordChange(d.before,'Перемещение '+(d.kind==='node'?'колодца':'вершины'));persist();render();if(d.wallMoved?.length)notify('Выходы 90° сохранены. Подстроены свободные концы: '+d.wallMoved.join(', '))}else if(d.kind==='node')showWell(d.id);else {state.inspectorTab='geometry';showEdge(d.edge);const i=edge().waypoints.findIndex(v=>v.id===d.id);if(i>=0)editRoute('turn',[],i)}return}if(d.moved)return;if(d.kind==='camera'&&d.hit){showEdge(d.hit.pipe||d.hit.edge);return}}
  if(state.view!=='plan'){const hit=ev.target.closest('[data-pipe],[data-edge]');if(hit)showEdge(hit.dataset.pipe||hit.dataset.edge);return}
  if(state.tool==='copy-well'){
   const before=clone(p);
@@ -482,7 +581,7 @@ if(referenceExample){state.scale='edge';state.object='pipe';state.view='plan';st
 if(referenceExample){const source=$('reference-source');source.innerHTML='<details><summary>Кулько · Д13 → Д13′ <span>По чертежу · есть допущения</span></summary><div>'+source.innerHTML+'</div></details>'}
 initializeConstructor();render();if(loadMessage)notify(loadMessage);
 window.addEventListener('beforeunload',ev=>{if(document.querySelector('[data-invalid-draft]')){ev.preventDefault();ev.returnValue=''}});
-projectLibrary=new ProjectLibrary({getModel:()=>p,checkStatus:()=>!p.wells.length||result?.valid?'':uniqueIssues(result?.issues||[]).some(v=>v.severity==='error'&&!isCalculationLimit(v))?'errors':'limited',legacyCandidates:legacyModels(),beforeLeave:()=>{flushEdit();clearTimeout(pending);try{if(document.querySelector('[data-invalid-draft]'))throw Error('Незавершённый ввод');validateProject(p);if(projectLibrary?.active)projectLibrary.schedule(p);return true}catch(error){notify('Перед переходом исправьте незаполненные поля.');return false}},activate:(model,item)=>{
+projectLibrary=new ProjectLibrary({getModel:()=>p,checkStatus:()=>!p.wells.length||result?.valid?'':uniqueIssues(result?.issues||[]).some(v=>v.severity==='error'&&!isCalculationLimit(v))?'errors':'limited',legacyCandidates:legacyModels(),beforeLeave:()=>{flushEdit();flushRefresh();try{if(document.querySelector('[data-invalid-draft]'))throw Error('Незавершённый ввод');validateProject(p);if(projectLibrary?.active)projectLibrary.schedule(p);return true}catch(error){notify('Перед переходом исправьте незаполненные поля.');return false}},activate:(model,item)=>{
  clearTimeout(pending);editSession=null;p=validateProject(model);const beforeCleanup=clone(p),removed=removeGeneratedLeads(p);history.past=[];history.future=[];layerUndo=null;planFrame=null;lastPlanHTML='';drag=null;
  if(removed){history.record(beforeCleanup,p,'Убрать автоматические изгибы');setTimeout(()=>{persist();notify('Автоматические изгибы убраны. Точки, заданные вручную, сохранены.')},0)}state.selection=[];state.groupMode=false;state.issueFocus=null;state.edgeId=p.edges[0]?.id;state.wellId=p.wells[0]?.id;state.scale=p.edges.length?'edge':'network';state.object=p.edges.length?'pipe':'well';state.view='plan';state.section=0;state.ratio=.5;state.tool=p.wells.length?'select':'well';state.connectFrom=null;state.inspectorTab='geometry';state.inspectorOpen=true;state.page='scene';state.zoom=1;state.zoom3d=1;state.pan3dX=state.pan3dY=0;render();
 }});
