@@ -84,6 +84,9 @@ services:
     image: ${SUPPLIER_APPROVAL_IMAGE:-kdfp-portal-supplier-approval:local}
     environment:
       DADATA_API_KEY: ${DADATA_API_KEY:-}
+      OPENWEBUI_API_KEY: ${OPENWEBUI_API_KEY:-}
+    dns:
+      - 192.168.30.200
     volumes:
       - supplier-approval-data:/data
     build:

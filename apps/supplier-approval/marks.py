@@ -46,7 +46,7 @@ from functools import lru_cache
 from reportlab.pdfgen import canvas
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from pypdf import PdfReader, PdfWriter, Transformation
+from pypdf import PdfReader, PdfWriter
 
 for font in ('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf','C:/Windows/Fonts/arial.ttf'):
     if Path(font).exists():
@@ -158,26 +158,41 @@ def locate(gray,width,height,length,position):
     # Retain thin table rules and light stamps. Ignore isolated scan noise only.
     ink=(gray<235).astype(np.uint8)
     _,labels,stats,_=cv2.connectedComponentsWithStats(ink)
-    keep=stats[:,cv2.CC_STAT_AREA]>=4
+    # Preserve long faint rules and small dark marks, ignore pale paper grain.
+    area=stats[:,cv2.CC_STAT_AREA]
+    dark=np.bincount(labels[gray<225],minlength=len(stats))>0
+    span=np.maximum(stats[:,cv2.CC_STAT_WIDTH],stats[:,cv2.CC_STAT_HEIGHT])
+    keep=(area>=4) & (dark | (area>=30) | (span>=10))
     keep[0]=False
     mask=cv2.dilate(keep[labels].astype(np.uint8),np.ones((5,5),np.uint8))
     sx,sy=gray.shape[1]/width,gray.shape[0]/height
-    top,bottom=9,int(height)-49
-    if position=='top':bottom=min(bottom,int(height*.33)-40)
-    if position=='bottom':top=max(top,int(height*.67))
-    if position=='middle':top,bottom=int(height*.33),min(bottom,int(height*.67)-40)
-    # Choose the lowest free band across all columns before trying the header.
+    # Coordinates are measured from the top of the original visible page.
+    height_needed=38
+    last=int(height)-height_needed-6
+    if isinstance(position,dict):
+        x,y=position.get('x'),position.get('y')
+        if not all(type(v) in (float,int) and 0<=v<=1 for v in (x,y)):
+            return None
+        x=max(10,min(int(width)-length-10,round(x*width-length/2)))
+        y=max(6,min(last,round(y*height-height_needed/2)))
+        area=mask[int(y*sy):int(np.ceil((y+height_needed)*sy)),int(x*sx):int(np.ceil((x+length)*sx))]
+        return None if area.any() else (x,y)
+    bands={'bottom':range(last,int(height*.67)-1,-1),
+           'top':range(6,int(height*.33)-height_needed+1),
+           'middle':range(int(height*.33),int(height*.67)-height_needed+1)}
+    order=('bottom','top') if position=='auto' else (position,)
     right=int(width)-length-10
     preferred=min(58,right)
     totals=[]
     for x in dict.fromkeys([preferred,10,right,*range(10,right,12)]):
         counts=np.count_nonzero(mask[:,int(x*sx):int(np.ceil((x+length)*sx))],axis=1)
         totals.append((x,np.cumsum(np.r_[0,counts])))
-    for y in range(bottom,top-1,-1):
-        a,b=int(y*sy),int(np.ceil((y+40)*sy))
-        for x,total in totals:
-            if total[b]==total[a]:
-                return x,y
+    for band in order:
+        for y in bands.get(band,()):
+            a,b=int(y*sy),int(np.ceil((y+height_needed)*sy))
+            for x,total in totals:
+                if total[b]==total[a]:
+                    return x,y
 
 
 def label(page,spot,lines,size):
@@ -233,8 +248,35 @@ def process(data,suppliers,role,name,manifest=None,filename='',choice=None,previ
     reader=PdfReader(BytesIO(data))
     writer=None if preview else PdfWriter(clone_from=reader)
     texts=[p.extract_text() or '' for p in reader.pages]
-    status,reason=resolve(suppliers,linked,'\n'.join(texts),filename)
-    stats=dict(pages=len(texts),existing=0,added=0,review=0,local=0,skipped=0,status=status,reason=reason,details=[])
+    text='\n'.join(texts)
+    status,reason=resolve(suppliers,linked,text,filename)
+    metadata=next((d for d in (manifest or {}).get('documents',[]) if d.get('sha256')==digest and d.get('ocr_attempted')), {})
+    ocr_attempted=bool(metadata)
+    source='scan' if ocr_attempted and linked else 'saved' if linked else 'text' if status!='unknown' else 'unresolved'
+    if not linked and status=='unknown' and not ocr_attempted and suppliers:
+        from requisites import recognize
+        found=recognize(data,suppliers,filename,text,len(texts))
+        if found:
+            status,reason=resolve(suppliers,[found],text,filename)
+            source='scan'
+        ocr_attempted=True
+    if metadata.get('information'):
+        status,reason,source='information','Уведомление о смене юридического адреса. Отметка не требуется','document'
+    elif metadata.get('evidence') and linked and not metadata.get('model_used'):
+        reason=metadata['evidence']+' · '+reason
+        source='evidence'
+    elif metadata.get('model_used') and linked:
+        source='model'
+        reason='Реквизиты уточнены моделью · '+reason
+    elif source=='scan':
+        reason='Реквизиты распознаны на скане · '+reason
+    elif ocr_attempted and not linked and source=='unresolved':
+        reason='Не удалось однозначно распознать реквизиты на скане · '+reason
+    if status=='unknown' and metadata.get('diagnostic'):
+        reason+=' · '+metadata['diagnostic']
+    if metadata.get('model_state')=='unavailable' and status=='unknown':
+        reason+=' · Модель недоступна, требуется проверка'
+    stats=dict(modelState=metadata.get('model_state',''),pages=len(texts),existing=0,added=0,review=0,local=0,skipped=0,status=status,reason=reason,requisiteSource=source,details=[])
     signed=bool(re.search(rb'/ByteRange\s*\[',data))
     with pdfium.PdfDocument(data) as rendered:
         for i,(page,text) in enumerate(zip(reader.pages,texts)):
@@ -260,7 +302,7 @@ def process(data,suppliers,role,name,manifest=None,filename='',choice=None,previ
                 key,why='existing','Уже есть блок согласования'
             elif action=='skip':
                 key,why='skipped','Пропущено вручную'
-            elif status=='outside' and action!='include':
+            elif status in ('outside','information') and action!='include':
                 key='skipped'
             elif status=='local' and action!='include':
                 key='local'
@@ -272,26 +314,17 @@ def process(data,suppliers,role,name,manifest=None,filename='',choice=None,previ
                 key,why='review','Возможна существующая отметка'
             else:
                 lines,size,length=block(role,name)
-                position=choice.get('position','auto')
+                manual=choice.get('placements',{}).get(str(i+1))
+                position=manual if manual is not None else choice.get('position','auto')
                 point=locate(gray,w,h,length,position)
-                # Reserve a footer on dense scans without changing the sheet size.
-                reserve=((not point or point[1]<h*.33) and position=='auto'
-                         and not text.strip() and not page.get('/Annots')
-                         and page.cropbox==page.mediabox and float(page.cropbox.left)==0
-                         and float(page.cropbox.bottom)==0 and h>=700 and w>=length+20
-                         and float(page.get('/UserUnit',1))==1)
-                if reserve:
-                    point=(min(58,int(w)-length-10),int(h)-49)
-                    if writer:
-                        target=writer.pages[i]
-                        if target.rotation:target.transfer_rotation_to_content()
-                        factor=(h-54)/h
-                        target.add_transformation(Transformation().scale(factor).translate((1-factor)*w/2,54))
                 if point:
-                    key,why='added',('Скан уменьшен пропорционально для поля внизу' if reserve else 'Место найдено')
+                    key='added'
+                    why='Положение выбрано вручную' if manual else 'Место найдено'
                     if not preview:label(writer.pages[i],point,lines,size)
                 else:
-                    key,why='review','Нет свободного места для блока'
+                    key='review'
+                    why=('Выбранное место занято. Укажите свободную область.' if manual else
+                         'Нет свободного места для блока. Выберите место в предпросмотре.')
             stats[key]+=1
             stats['details'].append(dict(page=i+1,state=key,message=why,point=point))
     if preview or not stats['added']:return data,stats

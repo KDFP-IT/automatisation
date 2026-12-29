@@ -290,7 +290,7 @@ def group_name(resources, sections):
     return 'Материалы и комплектующие'
 
 
-def analyze(data, overrides=None, zone_override='', manifest=None, reference=None, pdfs=(), enrich_addresses=True, region_override=''):
+def read_title(data, region_override='', zone_override=''):
     try:
         book=load_workbook(BytesIO(data),data_only=True)
     except Exception as error:
@@ -342,6 +342,7 @@ def analyze(data, overrides=None, zone_override='', manifest=None, reference=Non
             if 'наименование объекта' in value and cell.row>1:
                 object_name=clean(sheet.cell(cell.row-1,cell.column).value) or object_name
     if region_override:
+        zone=''
         region=region_of(region_override)
         if not region:
             raise ValueError('Выберите регион строительства из справочника.')
@@ -350,7 +351,7 @@ def analyze(data, overrides=None, zone_override='', manifest=None, reference=Non
         object_name=clean(sheet['A6'].value)
     region_source='Регион указан в КАЦ.' if region else ''
     if region_override:
-        region_source='Регион выбран пользователем для старой формы КАЦ.'
+        region_source='Регион выбран вручную.'
     options=zone_catalog().get(region,[])
     if not zone and len(options)==1:
         zone=str(options[0]['number'])
@@ -360,6 +361,19 @@ def analyze(data, overrides=None, zone_override='', manifest=None, reference=Non
     elif options and zone:
         zone=''
     zone_required=bool(region and len(options)>1 and not zone)
+    return sheet, header, columns, object_name, object_address, region, region_source, zone, zone_required
+
+
+def title_options(data):
+    *_, region, _, zone, _ = read_title(data)
+    options = {name: [{'number': item['number'], 'label': item.get('label',''), 'center': item.get('center','')}
+                      for item in entries] for name, entries in zone_catalog().items()}
+    return {'region':region, 'zone':zone, 'options':options}
+
+
+def analyze(data, overrides=None, zone_override='', manifest=None, reference=None, pdfs=(), enrich_addresses=True, region_override=''):
+    sheet, header, columns, object_name, object_address, region, region_source, zone, zone_required = read_title(
+        data, region_override, zone_override)
     resolved_address=object_address
     records = defaultdict(list)
     known_addresses=reference_addresses(reference)
@@ -424,7 +438,9 @@ def analyze(data, overrides=None, zone_override='', manifest=None, reference=Non
         if name not in entry['suppliers']:
             entry['suppliers'].append(name)
         identity = (inn or norm(name),kpp,key)
-        records[match.group(1)].append({'resource':get('resource'),'section':section,'heading':heading,'supplier':name,'inn':inn,'kpp':kpp,'warehouse':warehouse,'warehouse_region':supplier_region,'warehouse_zone':supplier_zone,'legal_address':legal_address,'status':status,'identity':identity,'selected':bool(sheet.cell(row,columns['resource']).font.bold),'row':row})
+        sites = [str(cell.value) for cell in sheet[row] if isinstance(cell.value,str)
+                 and re.fullmatch(r'(?i)(?:https?://)?(?:www\.)?[\w.-]+\.[a-zа-я]{2,}(?:/\S*)?',cell.value.strip())]
+        records[match.group(1)].append({'sites':sites,'resource':get('resource'),'section':section,'heading':heading,'supplier':name,'inn':inn,'kpp':kpp,'warehouse':warehouse,'warehouse_region':supplier_region,'warehouse_zone':supplier_zone,'legal_address':legal_address,'status':status,'identity':identity,'selected':bool(sheet.cell(row,columns['resource']).font.bold),'row':row})
     if not records:
         raise ValueError("Графы найдены, но не обнаружены предложения поставщиков. Проверьте номера позиций (например, 1.1) и заполнение наименований поставщиков.")
     if not region:
@@ -825,6 +841,8 @@ def archive_name(filename, used):
     return candidate
 
 def plan(pdfs,rows,role,name,manifest,choices):
+    from requisites import prepare
+    manifest=prepare(pdfs,rows,manifest)
     for i,(filename,data) in enumerate(pdfs):
         try:
             yield dict(name=filename,**approved_pdf(data,rows,role,name,manifest,filename,choices.get(str(i)),True)[1])
@@ -837,6 +855,9 @@ def generate(data, pdfs, overrides, zone, role, name, manifest=None, reference=N
         raise ValueError('В КАЦ не указан регион строительства. Выберите регион и повторите проверку.')
     if result.get('zoneRequired'):
         raise ValueError('В КАЦ не указана ценовая зона региона с несколькими зонами. Уточните её и повторите проверку.')
+    if pdfs:
+        from requisites import prepare
+        manifest=prepare(pdfs,result['suppliers'],manifest)
     doc=word(result,letter) if mode!="marks" else None
     archive=BytesIO()
     used=set()
