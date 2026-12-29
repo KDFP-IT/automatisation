@@ -364,6 +364,17 @@ class PdfChangesTest(unittest.TestCase):
         writer.write(path)
         self.assertEqual(list(footer_numbers(path,1)), [2])
 
+    def test_refresh_without_page_edits(self):
+        from revision import footer_numbers, apply_numbers
+        path = self.folder / "book.pdf"
+        self.make_book("book", [595] * 5)
+        apply_numbers(path, {n: [(None, n-1, ((550,25),11))] for n in (2, 4, 5)}, [])
+        self.assertEqual(edit_pdf(self.folder, "refresh", {}), (5, 0, 0))
+        result = self.folder / "result.pdf"
+        self.assertEqual({i: v[0] for i,v in footer_numbers(result,1).items()}, {2:1, 3:2, 4:3, 5:4})
+        edit_pdf(self.folder, "refresh", {"start": 2, "number": 7})
+        self.assertEqual([v[0] for v in footer_numbers(result,1).values()], [7, 8, 9, 10])
+
     def test_original_excel_numbering_and_repair(self):
         from unittest.mock import patch
         from assemble import restore_vector_summary

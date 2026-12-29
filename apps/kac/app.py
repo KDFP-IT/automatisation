@@ -400,7 +400,7 @@ def create_kac_app():
         pages = data.get("pages", "")
         revision = data.get("revision")
         owner = session.setdefault("owner", secrets.token_hex(16))
-        if action not in ("assemble", "replace", "delete", "insert", "inspect", "batch"):
+        if action not in ("assemble", "replace", "delete", "insert", "inspect", "batch", "refresh"):
             return jsonify(error="Выберите способ правки PDF."), 400
         if revision is not None and (not isinstance(revision, str) or not re.fullmatch("[a-f0-9]{32}", revision)
                                      or action in ("assemble", "inspect")):
@@ -408,7 +408,7 @@ def create_kac_app():
         if action in ("assemble", "inspect"):
             if not count or (action == "inspect" and count != 1):
                 return jsonify(error="Выберите документы КАЦ."), 400
-        elif action == "batch":
+        elif action in ("batch", "refresh"):
             if not revision:
                 return jsonify(error="Загрузите исходную книгу для проверки."), 400
         else:
@@ -424,6 +424,13 @@ def create_kac_app():
                         or not (root / revision / "result.pdf").is_file()):
                     return jsonify(error="Срок хранения истёк. Загрузите КАЦ ещё раз."), 404
             edits, files = None, []
+            if action == "refresh":
+                if count or not isinstance(pages, dict):
+                    return jsonify(error="Для обновления достаточно исходной книги."), 400
+                if pages and any(type(pages.get(k)) is not int or not 1 <= pages[k] <= limit
+                                 for k, limit in (("start", source_job["pages"]), ("number", 999999))):
+                    return jsonify(error="Проверьте начальную страницу PDF и её номер."), 400
+                edits = []
             if action == "batch":
                 try:
                     edits, files = parse_edits(data.get("edits"), source_job["pages"])
