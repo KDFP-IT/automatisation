@@ -122,29 +122,78 @@ function validateEdge(p,e,res){
  for(const [w,port]of [[res.from,res.portA],[res.to,res.portB]]){if(!isPhysicalWell(w))continue;const g=wellGeometry(w,p);if(port.invert+e.diameter>g.bodyTop-w.slab+1e-8)errors.push('Труба у узла «'+w.name+'» не помещается по высоте рабочей части.');}
  return [...new Set(errors)];
 }
+function fillVolume(lo,hi,a,b,pl,ph,weight){
+ return Math.max(0,overlap(lo,hi,a,b)-overlap(Math.max(lo,a),Math.min(hi,b),pl,ph))*weight;
+}
+function addInterval(result,lo,hi,pl,ph,weight,c,section,layerLevels,layers){
+ result.excavation+=(hi-lo)*weight;
+ result.pipe+=overlap(lo,hi,pl,ph)*weight;
+ const bedTop=c.bottom+section.bedding;
+ result.bedding+=fillVolume(lo,hi,c.bottom,bedTop,pl,ph,weight);
+ if(section.around){
+  const aroundTop=c.axis+c.verticalR;
+  result.around+=fillVolume(lo,hi,bedTop,aroundTop,pl,ph,weight);
+  result.protection+=fillVolume(lo,hi,aroundTop,c.fillTop,pl,ph,weight);
+ }
+ let previous=c.ground;
+ for(let i=0;i<layers.length;i++){
+  result.soils[layers[i].soil]+=overlap(lo,hi,layerLevels[i],previous)*weight;
+  previous=layerLevels[i];
+ }
+}
 export function integrateEdge(p,e,res,{step=.22,crossSamples=56}={}){
+ if(!Number.isFinite(res.length)||res.length<=0||!Number.isFinite(step)||!Number.isSafeInteger(crossSamples)||crossSamples<=0)throw Error('Проверьте длину участка и шаг расчёта.');
  step=Math.max(step,res.length/1200);
  const result={excavation:0,pipe:0,fill:0,bedding:0,around:0,protection:0,backfill:0,excluded:0,soils:Object.fromEntries(p.soils.map(s=>[s.id,0]))};
- const pits=p.wells.filter(isPhysicalWell).map(w=>({w,g:wellGeometry(w,p)}));
+ // A circle enclosing the top rectangle is conservative for any pit rotation.
+ const pits=p.wells.filter(isPhysicalWell).map(w=>{
+  const g=wellGeometry(w,p),radius=g.m>=0?Math.hypot(g.topW,g.topL)/2+1e-6:Infinity;
+  return {w,g,radius};
+ });
+ const nearby=[],cuts=[],levels=new Float64Array(e.layers.length);
  const boundaries=[...new Set([0,res.length,...res.points.map(p=>p.s),...e.sections.flatMap(s=>[s.a*res.length,s.b*res.length])])].sort((a,b)=>a-b);
  for(let k=1;k<boundaries.length;k++){
   const start=boundaries[k-1],end=boundaries[k],n=Math.max(1,Math.ceil((end-start)/step)),ds=(end-start)/n;
+  if(!Number.isSafeInteger(n)||start<0||end>res.length*(1+1e-6))throw Error('Проверьте границы отрезков.');
   for(let i=0;i<n;i++){
    const s=start+(i+.5)*ds,section=sectionAt(e,res,s);if(section.method!=='trench')continue;const c=crossSection(e,res,section,s),xMin=-section.width/2-c.left*c.depth,xMax=section.width/2+c.right*c.depth,dx=(xMax-xMin)/crossSamples;
+   const span=Math.max(Math.abs(xMin),Math.abs(xMax)),weight=ds*dx,gradeFactor=Math.sqrt(1+c.grade*c.grade);
+   nearby.length=0;
+   for(const pit of pits){
+    const limit=pit.radius+span;
+    if(Math.abs(pit.w.x-c.x)>limit||Math.abs(pit.w.y-c.y)>limit)continue;
+    nearby.push(pit);
+   }
+   for(let l=0;l<e.layers.length;l++)levels[l]=c.ground-lerp(e.layers[l].start,e.layers[l].end,s/res.length);
    for(let j=0;j<crossSamples;j++){
     const x=xMin+(j+.5)*dx,lowerY=x < -section.width/2?(-x-section.width/2)/c.left:x>section.width/2?(x-section.width/2)/c.right:0;
     const lower=c.bottom+lowerY,upper=c.ground;if(!Number.isFinite(lower)||upper<=lower)continue;
-    const wx=c.x-c.dy*x,wy=c.y+c.dx*x,cuts=pits.map(({w,g})=>pitInterval(w,g,wx,wy)).filter(Boolean);
-    const intervals=subtract([lower,upper],cuts),weight=ds*dx,pipeHalf=Math.abs(x)<c.radius?Math.sqrt(c.radius*c.radius-x*x)*Math.sqrt(1+c.grade*c.grade):0;
-    const pl=c.axis-pipeHalf,ph=c.axis+pipeHalf,bedTop=c.bottom+section.bedding,aroundTop=c.axis+c.verticalR;
-    result.excluded+=((upper-lower)-sum(intervals.map(([lo,hi])=>hi-lo)))*weight;
-    for(const[lo,hi]of intervals){
-     result.excavation+=(hi-lo)*weight;result.pipe+=overlap(lo,hi,pl,ph)*weight;
-     const material=(a,b)=>Math.max(0,overlap(lo,hi,a,b)-overlap(Math.max(lo,a),Math.min(hi,b),pl,ph))*weight;
-     result.bedding+=material(c.bottom,bedTop);
-     if(section.around){result.around+=material(bedTop,aroundTop);result.protection+=material(aroundTop,c.fillTop)}
-     let previous=0;for(const layer of e.layers){const bottom=lerp(layer.start,layer.end,s/res.length);result.soils[layer.soil]+=overlap(lo,hi,c.ground-bottom,c.ground-previous)*weight;previous=bottom}
+    if(cuts.length)cuts.length=0;
+    if(nearby.length){
+     const wx=c.x-c.dy*x,wy=c.y+c.dx*x;
+     for(const {w,g} of nearby){
+      const cut=pitInterval(w,g,wx,wy);
+      if(cut&&cut[0]<upper&&cut[1]>lower)cuts.push(cut);
+     }
     }
+    const pipeHalf=Math.abs(x)<c.radius?Math.sqrt(c.radius*c.radius-x*x)*gradeFactor:0;
+    const pl=c.axis-pipeHalf,ph=c.axis+pipeHalf;
+    if(!cuts.length){
+     addInterval(result,lower,upper,pl,ph,weight,c,section,levels,e.layers);
+     continue;
+    }
+    let remaining=0;
+    if(cuts.length===1){
+     const [a,b]=cuts[0];
+     if(lower<a){remaining+=a-lower;addInterval(result,lower,a,pl,ph,weight,c,section,levels,e.layers)}
+     if(b<upper){remaining+=upper-b;addInterval(result,b,upper,pl,ph,weight,c,section,levels,e.layers)}
+    }else{
+     for(const [lo,hi] of subtract([lower,upper],cuts)){
+      remaining+=hi-lo;
+      addInterval(result,lo,hi,pl,ph,weight,c,section,levels,e.layers);
+     }
+    }
+    result.excluded+=((upper-lower)-remaining)*weight;
    }
   }
  }
