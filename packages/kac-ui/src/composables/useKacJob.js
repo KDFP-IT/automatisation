@@ -100,7 +100,7 @@ export function useKacJob() {
       }, warnings => { earlyWarnings.value = warnings })
       if (options.action !== 'inspect') {
         active.value = id
-        try { sessionStorage.setItem(storage, JSON.stringify({ id, editing: options.action === 'batch', start: options.start })) } catch {}
+        try { sessionStorage.setItem(storage, JSON.stringify({ id, editing: ['batch', 'refresh'].includes(options.action), start: options.start })) } catch {}
       }
       stage.value = 'queued'
       progress.value = Math.max(progress.value, 15)

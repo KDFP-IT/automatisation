@@ -697,7 +697,7 @@ def plan_summary_numbers(path, targets, numbers, delta, changes, expected, notic
             existing = numbers.get(index)
             if existing:
                 if existing[0] != value:
-                    changes[dest] = [(existing[0], value, None)]
+                    changes.setdefault(dest, []).append((existing[0], value, None))
             else:
                 with closing(doc[index-1]) as page:
                     w, h = page.get_size()
@@ -711,13 +711,13 @@ def plan_summary_numbers(path, targets, numbers, delta, changes, expected, notic
                                     break
                     if not free:
                         notices.append(f"Страница PDF {dest}. Не удалось безопасно поставить номер {value} "
-                                       "на сводной таблице. Проверьте нижнее правое поле Excel.")
+                                       "в нижнем правом углу. Проверьте свободное место.")
                         continue
-                    changes[dest] = [(None, value, ("summary", x, y))]
+                    changes.setdefault(dest, []).append((None, value, ("summary", x, y)))
             expected[dest] = value
 
 
-def plan_revision(path, book, writer, edits, positions, notices, expected, links, outline):
+def plan_revision(path, book, writer, edits, positions, notices, expected, links, outline, refresh=None):
     mapping = offers(path, book)
     changed = {i for edit in edits for i in range(edit["start"], edit["last"] + 1)}
     retained = {i: info for i, info in mapping.items() if i not in changed}
@@ -766,6 +766,31 @@ def plan_revision(path, book, writer, edits, positions, notices, expected, links
             for msg in duplicate_pages(path, mapping, path.with_name(edit["file"]), edit["label"], changed):
                 notices.append(Remark(prefix + msg) if isinstance(msg, Remark) else prefix + msg)
     numbers = footer_numbers(path, 1)
+    if refresh is not None:
+        from collections import Counter
+        if refresh:
+            start = refresh["start"]
+            delta = refresh["number"] - start
+        else:
+            votes = Counter(num-i for i,(num,_,_) in numbers.items() if i not in summary)
+            if not votes or votes.most_common(1)[0][1] <= sum(votes.values()) / 2:
+                raise ValueError("Не удалось определить нумерацию. Укажите первый нумеруемый лист PDF и его номер.")
+            delta = votes.most_common(1)[0][0]
+            start = min(i for i,(num,_,_) in numbers.items() if num == i + delta)
+        changes = {}
+        if not toc:
+            notices.append("Содержание со ссылками не найдено. Проверьте его вручную.")
+        for i, target, value, rect in toc:
+            if target < start:
+                notices.append(f"Переход на лист PDF {target} ведёт до начала нумерации. Проверьте содержание.")
+                continue
+            number = target + delta
+            links.append((i, target, number))
+            if number != value:
+                changes.setdefault(i, []).append((value, number, rect))
+        plan_summary_numbers(path, {i:i for i in range(start,len(book.pages)+1)},
+                             numbers, delta, changes, expected, notices)
+        return changes
     if len(numbers) < 2:
         notices.append("Не найдена сквозная нумерация. Для автоматического пересчёта используйте PDF из сборки КАЦ.")
         return {}
@@ -890,7 +915,9 @@ def apply_numbers(output, changes, notices):
                                         if not (l-2 <= (a+c)/2 <= r+2 and bottom-2 <= (b+d)/2 <= top+2):
                                             continue
                                     obj.textpage = text
-                                    if obj.extract().strip() == str(old) and not (position is None and in_table_cell(page, obj.get_bounds())):
+                                    value = obj.extract().strip()
+                                    if (value.isdecimal() and len(value) <= 6 and int(value) == old
+                                            and not (position is None and in_table_cell(page, obj.get_bounds()))):
                                         candidates.append(obj)
                             if len(candidates) != 1:
                                 notices.append(f"Страница {n}. Проверьте замену номера {old} на {new}.")

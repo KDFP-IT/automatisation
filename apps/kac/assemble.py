@@ -1091,6 +1091,8 @@ def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto",
 
         book = read("book.pdf", "Готовый КАЦ")
         total = len(book.pages)
+        if action == "refresh":
+            edits = []
         if edits is None:
             edits, files = parse_edits([dict(action=action, pages=pages, insertion=insertion)], total)
             if files:
@@ -1155,7 +1157,8 @@ def edit_pdf(folder, action, pages, *, label="", notices=None, insertion="auto",
                 writer.merge(edit["dest"] - 1 + size, replacement, pages=(size, edit["added"]), import_outline=False)
         from revision import plan_revision
         expected, links, outline = {}, [], {}
-        changes = plan_revision(folder / "book.pdf", book, writer, edits, positions, notices, expected, links, outline)
+        changes = plan_revision(folder / "book.pdf", book, writer, edits, positions, notices, expected, links, outline,
+                                refresh=pages if action == "refresh" else None)
         # Clone reachable pages only, without decoding JBIG2 scans for deduplication.
         from tempfile import TemporaryFile
         intermediate = stack.enter_context(TemporaryFile())

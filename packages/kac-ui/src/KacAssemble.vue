@@ -14,6 +14,9 @@ const original = ref(false)
 const editing = ref(false)
 const book = ref()
 const catalog = ref()
+const customNumbering = ref(false)
+const firstSheet = ref(3)
+const firstNumber = ref(2)
 const inspecting = ref(false)
 let editId = 0
 const newEdit = () => ({ id: ++editId, summary: false, original: false, action: 'replace', insertion: 'new', range: '', offer: '', file: undefined })
@@ -135,6 +138,7 @@ function choosePdf(file, row) {
 }
 
 function clearEdit() {
+  customNumbering.value = false
   catalog.value = book.value = undefined
   edits.value = [newEdit()]
   error.value = ''
@@ -413,8 +417,8 @@ function notifyDone() {
   })
 }
 
-async function submit() {
-  if (inspecting.value || problems.value.length) return
+async function submit(event, refresh = false) {
+  if (inspecting.value || (!refresh && problems.value.length)) return
   error.value = ''
   started.value = Date.now()
   phase.value = 'progress'
@@ -422,9 +426,10 @@ async function submit() {
     const override = manualCaption.value && sheetFile.value ? caption.value.trim() : ''
     result.value = await run(editing.value ? {
       start: started.value, caption: override,
-      action: 'batch',
+      action: refresh ? 'refresh' : 'batch',
       revision: catalog.value.id,
-      edits: plan.value
+      pages: refresh && customNumbering.value ? { start: firstSheet.value, number: firstNumber.value } : {},
+      edits: refresh ? [] : plan.value
     } : {
       sections: analysis.value.sections.map(node => Number(node.number)),
       start: started.value, caption: override,
@@ -528,6 +533,16 @@ onMounted(async () => {
               <strong>В документе {{ catalog.pages }} стр.</strong>
               <UButton type="button" color="neutral" variant="outline" icon="i-lucide-file-text" label="Открыть перед правкой" @click="openPdf(catalog.id)" />
             </div>
+            <details class="rounded-xl border border-default p-4">
+              <summary class="cursor-pointer font-semibold">Обновить содержание и номера страниц</summary>
+              <p class="my-3 text-sm text-muted">Используются переходы в содержании и нумерация исходной книги. Если номеров нет, укажите начало вручную. Действия из списка ниже не применяются.</p>
+              <label class="flex items-center gap-2"><input v-model="customNumbering" type="checkbox"> Задать начало нумерации</label>
+              <div v-if="customNumbering" class="mt-3 flex flex-wrap gap-4">
+                <label>Первый нумеруемый лист PDF <input v-model.number="firstSheet" type="number" class="w-20 rounded border p-1"></label>
+                <label>Номер на этом листе <input v-model.number="firstNumber" type="number" class="w-20 rounded border p-1"></label>
+              </div>
+              <UButton type="button" class="mt-3" icon="i-lucide-refresh-cw" label="Обновить содержание и нумерацию" @click="submit($event, true)" />
+            </details>
             <p v-if="catalog.word" class="text-sm text-muted">Word переведён в PDF. {{ catalog.normalized ? 'В разделах прайс-листов восстановлена сквозная нумерация.' : 'Номера страниц могут отличаться от Word.' }} Сверьтесь с предпросмотром.</p>
             <p class="text-sm text-muted">Все номера берите из исходного PDF, включая обложку. При добавлении действий пересчитывать страницы не нужно.</p>
             <fieldset v-for="(row, i) in edits" :key="row.id" class="grid min-w-0 gap-4 rounded-xl border border-default p-4">
