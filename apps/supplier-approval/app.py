@@ -102,11 +102,20 @@ class Handler(BaseHTTPRequestHandler):
             request=json.loads(self.rfile.read(length))
             data=base64.b64decode(request['xlsx'],validate=True)
             overrides=request.get('overrides',{})
+            if self.path=='/supplier-approval/api/title':
+                from approval import title_options
+                return self.send(200,title_options(data))
             zone=request.get('zone','')
             manifest=request.get('manifest') or {}
             reference=base64.b64decode(request['reference_docx'],validate=True) if request.get('reference_docx') else None
             if manifest and (manifest.get('schema')!=1 or not isinstance(manifest.get('documents'),list)):
                 raise ValueError('Неверный формат данных поставщиков.')
+            if 'freshRun' in manifest:
+                import re
+                run_id=manifest['freshRun']
+                if not isinstance(run_id,str) or not re.fullmatch('[a-f0-9]{32}',run_id):
+                    raise ValueError('Повторите проверку КП.')
+                manifest={'schema':1,'documents':[],'freshRun':run_id}
             pdfs=[(x['name'],base64.b64decode(x['data'],validate=True)) for x in request.get('pdfs',[])]
             mode=request.get('mode','combined')
             if mode not in ('table','marks','combined'):
@@ -118,13 +127,37 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.endswith('/preview') and mode=='marks' and len(pdfs)==1:
                 from approval import approved_pdf
                 result=analyze(data,overrides,zone,manifest,enrich_addresses=False,region_override=request.get('region',''))
+                from requisites import prepare
+                manifest=prepare(pdfs,result['suppliers'],manifest)
                 filename,pdf=pdfs[0]
-                output,_=approved_pdf(pdf,result['suppliers'],request.get('role',''),request.get('name',''),manifest,filename,request.get('choices',{}).get('0'))
+                output,preview_stats=approved_pdf(pdf,result['suppliers'],request.get('role',''),request.get('name',''),manifest,filename,request.get('choices',{}).get('0'))
+                if 'preview_page' in request:
+                    import pypdfium2 as pdfium
+                    from io import BytesIO
+                    with pdfium.PdfDocument(output) as document:
+                        index=int(request['preview_page'])
+                        if not 1<=index<=len(document):
+                            raise ValueError('Страница вне диапазона PDF.')
+                        page=document[index-1]
+                        try:
+                            scale=min(2.0,1800/max(page.get_size()))
+                            bitmap=page.render(scale=scale)
+                            try:
+                                image=BytesIO()
+                                bitmap.to_pil().save(image,format='PNG')
+                                return self.send(200,{'detail':preview_stats['details'][index-1],'page':index,'pages':len(document),'image':base64.b64encode(image.getvalue()).decode()})
+                            finally:
+                                bitmap.close()
+                        finally:
+                            page.close()
                 return self.send(200,output,'application/pdf')
             if self.path.endswith('/analyze'):
                 result=analyze(data,overrides,zone,manifest,reference,pdfs,enrich_addresses=mode!='marks',region_override=request.get('region',''))
                 if mode=='marks' and request.get('preview'):
-                    from approval import plan
+                    import hashlib
+                    from approval import plan, manifest_suppliers
+                    hashes={sha for sha,_ in manifest_suppliers(manifest)}
+                    result['linkedCount']=sum(hashlib.sha256(raw).hexdigest() in hashes for _,raw in pdfs)
                     result['duplicates']=duplicate_check(pdfs)
                     result['plan']=list(plan(pdfs,result['suppliers'],request.get('role',''),request.get('name',''),manifest,request.get('choices',{})))
                 result.pop('suppliers')

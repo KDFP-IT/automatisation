@@ -9,6 +9,71 @@ from marks import process, resolve
 
 
 class MarkTests(unittest.TestCase):
+    def test_scanned_inn_needs_valid_digits_and_corroboration(self):
+        from requisites import select_record, valid_inn
+        rows=[
+            dict(inn='4205233532', kpp='420501001', supplier='ООО ГДК'),
+            dict(inn='2308273205', kpp='231101001', supplier='ООО Пример'),
+        ]
+        self.assertTrue(valid_inn('4205233532'))
+        self.assertFalse(valid_inn('4205233533'))
+        self.assertEqual(select_record('ИНН/КПП 4205233532/420501001',rows,'КП ГДК.pdf')['kpp'],'420501001')
+        self.assertIsNone(select_record('ИНН 4205233533',rows,'КП ГДК.pdf'))
+        text='ИНН 4205233532\nИНН 2308273205'
+        self.assertIsNone(select_record(text,rows,'КП.pdf'))
+        self.assertEqual(select_record(text,rows,'КП ГДК.pdf')['inn'],'4205233532')
+
+    def test_model_requisites_require_matching_supplier(self):
+        from requisite_model import parse_answer
+        from requisites import validate_model_record
+        rows=[dict(inn='4205233532', kpp='420501001', supplier='ООО ГДК')]
+        record=parse_answer('```json\n{"supplier":"ООО ГДК","inn":"4205233532","kpp":"420501001","warehouse_address":""}\n```')
+        self.assertEqual(validate_model_record(record,rows)['inn'],'4205233532')
+        self.assertIsNone(validate_model_record(dict(record,supplier='Другая организация'),rows))
+        self.assertIsNone(validate_model_record(dict(record,inn='4205233533'),rows))
+        self.assertIsNone(validate_model_record(dict(record,kpp='1234'),rows))
+        self.assertIsNone(parse_answer('Нет данных'))
+
+    def test_model_only_for_unresolved_scan(self):
+        from unittest.mock import patch
+        from requisites import prepare
+        writer=PdfWriter()
+        writer.add_blank_page(595,842)
+        stream=BytesIO()
+        writer.write(stream)
+        raw=stream.getvalue()
+        rows=[dict(inn='4205233532', kpp='420501001', supplier='ООО ГДК',
+                   identity='warehouse', warehouse='Кемерово', status='local')]
+        record=dict(inn='4205233532',kpp='420501001',supplier='ООО ГДК',warehouse_address='')
+        with patch('requisites.recognize',return_value=None), patch('requisite_model.RequisiteModel.read',return_value=(record,'answered')) as model:
+            result=prepare([('КП.pdf',raw)],rows,{})
+            self.assertTrue(result['documents'][0]['model_used'])
+            self.assertEqual(result['documents'][0]['suppliers'],[record])
+            model.assert_called_once()
+        with patch('requisites.recognize',return_value=record), patch('requisite_model.RequisiteModel.read') as model:
+            result=prepare([('КП.pdf',raw)],rows,{})
+            self.assertEqual(result['documents'][0]['suppliers'],[record])
+            model.assert_not_called()
+        with patch('requisites.recognize',return_value=None), patch('requisite_model.RequisiteModel.read',return_value=(None,'unavailable')):
+            result=prepare([('КП.pdf',raw)],rows,{})
+            self.assertEqual(result['documents'][0]['model_state'],'unavailable')
+            self.assertEqual(result['documents'][0]['suppliers'],[])
+
+    def test_extra_evidence_and_exclusions(self):
+        from requisites import extra_evidence
+        rows=[dict(inn='5404082738', supplier='ООО Поставщик',sites=['https://test.example/'])]
+        text='Поставщик: Общество с ограниченной ответственностью «Поставщик», ИНН 5404082738, КПП 540401001\nПокупатель ИНН 4205235988'
+        self.assertEqual(extra_evidence(text,'счет.pdf',rows)['suppliers'][0]['inn'],'5404082738')
+        self.assertFalse(extra_evidence('Покупатель ИНН 4205235988','счет.pdf',rows))
+        self.assertFalse(extra_evidence('Поставщик','КП Поставщик.pdf',rows))
+        self.assertFalse(extra_evidence('www.other-test.example','КП Поставщик.pdf',rows))
+        self.assertTrue(extra_evidence('www.test.example','КП Поставщик.pdf',rows)['suppliers'])
+        notice='Информируем об изменении юридического адреса'
+        self.assertTrue(extra_evidence(notice,'письмо.pdf',rows)['information'])
+        self.assertFalse(extra_evidence(notice+' Коммерческое предложение','письмо.pdf',rows))
+        outside=extra_evidence('Компания «Сибирь» ИНН 4205215558','счет.pdf',rows)
+        self.assertEqual(resolve(rows,outside['suppliers'],'','')[0],'outside')
+
     def test_written_pages_and_repeat(self):
         writer = PdfWriter()
         for rotation in (0, 90, 180, 270):
@@ -49,6 +114,11 @@ class MarkTests(unittest.TestCase):
         self.assertGreaterEqual(y, 768)
         scan[420:842:24, :] = 100
         self.assertIsNone(locate(scan, 595, 842, 300, 'bottom'))
+        self.assertLess(locate(scan,595,842,300,'auto')[1],280)
+        scan[:300,:]=100
+        self.assertIsNone(locate(scan,595,842,300,'auto'))
+        self.assertIsNone(locate(scan,595,842,300,{'x':.5,'y':.2}))
+        self.assertEqual(locate(scan,595,842,300,{'x':.5,'y':.42}),(148,335))
 
     def test_spaced_customer_role_in_text(self):
         from reportlab.pdfgen.canvas import Canvas
