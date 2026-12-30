@@ -4,6 +4,8 @@ services:
     build:
       context: ../..
       dockerfile: apps/pd/Dockerfile
+    environment:
+      OPENWEBUI_API_KEY: ${OPENWEBUI_API_KEY:-}
     pull_policy: never
     restart: unless-stopped
     read_only: true

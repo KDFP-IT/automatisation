@@ -131,7 +131,7 @@ def norm(text):
     return ''.join(text.split()).casefold()
 
 
-def pdf_checks(pdf_path, candidate, check_cancel=None):
+def pdf_checks(pdf_path, candidate, check_cancel=None, inspect_pages=None):
     import pdfplumber
     errors = []
     with pdfplumber.open(pdf_path) as pdf:
@@ -166,6 +166,8 @@ def pdf_checks(pdf_path, candidate, check_cancel=None):
                 check_cancel()
             if any(c['x0'] < -1 or c['x1'] > page.width+1 or c['top'] < -1 or c['bottom'] > page.height+1 for c in page.chars):
                 errors.append(f'Текст выходит за границы листа {i+1}')
+        if inspect_pages is not None:
+            inspect_pages(pdf.pages)
         return {'pages':len(pdf.pages),'errors':errors,
                 'fonts':sorted({c['fontname'] for p in pdf.pages for c in p.chars})}
 

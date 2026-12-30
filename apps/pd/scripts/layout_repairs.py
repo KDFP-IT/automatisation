@@ -49,15 +49,28 @@ def titles_and_refs(source, output, sizes=(16, 16)):
                 if table is not None:
                     rows = table.findall(core.w("tr"))
                     headers = core.first_header_rows(rows)
-                    if len(headers) >= 5 and len(rows) - len(headers) <= 2:
+                    levels = [i for i in headers if not core.column_number_values(rows[i])]
+                    if len(levels) > 4 and len(rows) > len(headers) and len(levels) == len(headers):
+                        if add_number_row(table, sorted(headers), template_number_row()):
+                            rows = table.findall(core.w("tr"))
+                            headers = core.first_header_rows(rows)
+                    if len(levels) > 4 and len(rows) - len(headers) <= 2:
                         # A tall rotated header with one result row belongs together.
                         for row in rows[:-1]:
                             for cell_p in core.xp(row, "./w:tc/w:p"):
                                 core.set_property(cell_p, "keepNext", core.property_node("keepNext","1"))
+                        spacers = []
                         following = core.neighbor(table, 1)
                         while core.empty_p(following):
+                            spacers.append(following)
                             following = core.neighbor(following, 1)
                         if following is not None and core.style(following) == "CtrlAltT":
+                            # Blank separators can occupy a whole page before a forced break.
+                            for spacer in spacers:
+                                if not core.xp(spacer, "./*[not(self::w:pPr)]|./w:pPr/w:sectPr"):
+                                    core.set_property(spacer, "spacing", core.ET.Element(core.w("spacing"), {
+                                        core.w("before"): "0", core.w("after"): "0",
+                                        core.w("line"): "20", core.w("lineRule"): "exact"}))
                             core.set_property(following, "pageBreakBefore", core.property_node("pageBreakBefore","1"))
             if core.is_continuation_title(p):
                 format_continuation(p)
@@ -495,10 +508,22 @@ def add_number_row(table, headers, sample):
     for cell in row.findall(core.w("tc")):
         row.remove(cell)
     sample_cell = sample.find(core.w("tc"))
-    for number, column in enumerate(grid, 1):
+    # Word may keep extra grid lines inside merged cells. Only number
+    # boundaries that actually occur in the header or data.
+    widths = [int(core.val(col, "w") or 0) for col in grid]
+    boundaries = {0, len(grid)}
+    for source_row in rows:
+        for start, end, _ in core.cell_ranges(source_row):
+            if end > len(grid):
+                return False
+            boundaries.update((start, end))
+    edges = sorted(boundaries)
+    for number, (start, end) in enumerate(zip(edges, edges[1:]), 1):
         cell = deepcopy(sample_cell)
         width = core.one(cell, "./w:tcPr/w:tcW")
-        width.set(core.w("w"),core.val(column,"w"))
+        width.set(core.w("w"), str(sum(widths[start:end])))
+        if end - start > 1:
+            width.addnext(core.property_node("gridSpan", str(end-start)))
         width.set(core.w("type"),"dxa")
         for marker in core.xp(cell,".//w:commentRangeStart|.//w:commentRangeEnd|.//w:commentReference"):
             marker.getparent().remove(marker)
@@ -616,6 +641,32 @@ def grid_cut(rows, headers, start, grids, pages):
         if bounds[-1] > 720 or safe[groups] - safe[groups-1] > 1:
             groups -= 1
     return safe[groups]
+
+
+def group_rows(rows):
+    for i in range(len(rows)-1):
+        if core.xp(rows[i+1], "./w:tc/w:tcPr/w:vMerge[not(@w:val='restart')]"):
+            for p in core.xp(rows[i], "./w:tc/w:p"):
+                core.set_property(p,"keepNext",core.property_node("keepNext","1"))
+
+
+def merged_overflow_cut(rows, first, cut, next_page, current_page):
+    """The first visible item number can follow a partial vertical merge.
+    Match its trailing cells before moving the entire group to the next page.
+    """
+    if cut <= first + 1:
+        return cut
+    start = cut - 1
+    while start > first and core.xp(rows[start], "./w:tc/w:tcPr/w:vMerge[not(@w:val='restart')]"):
+        start -= 1
+    if start == first or start == cut - 1:
+        return cut
+    for row in rows[start+1:cut]:
+        for cell in row.findall(core.w("tc")):
+            key = norm(core.plain(cell))
+            if len(key) >= 5 and key in next_page and key not in current_page:
+                return start
+    return cut
 
 
 def split_continuations(source, pdf_path, output, prepare=False):
@@ -745,6 +796,8 @@ def split_continuations(source, pdf_path, output, prepare=False):
                     cut -= 2
                 while cut>len(headers) and core.xp(rows[cut],".//w:vMerge[not(@w:val='restart')]"):
                     cut -= 1
+                if not cuts and repeated:
+                    cut = merged_overflow_cut(rows, len(headers), cut, text, pages[start][0])
                 if not prepare and first_row_on_next_page and not cuts and cut - 1 in data_starts:
                     previous = cut - 1
                     if previous > (cuts[-1] if cuts else len(headers)) and not core.xp(
@@ -809,6 +862,7 @@ def split_continuations(source, pdf_path, output, prepare=False):
                         part.append(deepcopy(node))
                 if repeating:
                     part.append(repeated_caption(caption, part))
+                    group_rows(rows[a:b])
                 for i in continuation_headers:
                     header = deepcopy(rows[i])
                     if repeating:
