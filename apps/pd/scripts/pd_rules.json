@@ -1,0 +1,660 @@
+[
+  {
+    "id": "PD-001",
+    "section": "Обложка и титул",
+    "comments": [
+      1
+    ],
+    "requirement": "Таблицы без границ, назначение каждой строки сохраняется",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.restore_cover_reserve",
+      "legacy_layout.covers"
+    ]
+  },
+  {
+    "id": "PD-002",
+    "section": "Обложка и титул",
+    "comments": [
+      2,
+      8
+    ],
+    "requirement": "Название объекта от ГИПа, Times New Roman 16 пт, жирный",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.covers",
+      "pd_server.process_check"
+    ]
+  },
+  {
+    "id": "PD-003",
+    "section": "Обложка и титул",
+    "comments": [
+      3,
+      9
+    ],
+    "requirement": "«Проектная документация» — Times New Roman 18 пт, жирный",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.covers"
+    ]
+  },
+  {
+    "id": "PD-004",
+    "section": "Обложка и титул",
+    "comments": [
+      4,
+      10
+    ],
+    "requirement": "Раздел, подраздел, часть, книга и их сочетания — Times New Roman 14 пт, жирный",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.covers"
+    ]
+  },
+  {
+    "id": "PD-005",
+    "section": "Обложка и титул",
+    "comments": [
+      5,
+      11
+    ],
+    "requirement": "Шифр ГИПа — Times New Roman 14 пт, жирный",
+    "coverage": "partial",
+    "handlers": [
+      "legacy_layout.covers",
+      "check_pd.covers"
+    ]
+  },
+  {
+    "id": "PD-006",
+    "section": "Обложка и титул",
+    "comments": [
+      6
+    ],
+    "requirement": "До экспертизы убрать надписи и границы блока, сохранить строки",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.cover_expertise",
+      "check_pd.canonical_hidden_reserve"
+    ]
+  },
+  {
+    "id": "PD-007",
+    "section": "Обложка и титул",
+    "comments": [
+      6
+    ],
+    "requirement": "Ответ экспертизе, видимый блок изменений, Times New Roman 11 пт, жирный",
+    "coverage": "partial",
+    "handlers": [
+      "pd_server.process_check",
+      "check_pd.format_revision_cells",
+      "check_pd.cover_expertise"
+    ]
+  },
+  {
+    "id": "PD-008",
+    "section": "Обложка и титул",
+    "comments": [
+      7
+    ],
+    "requirement": "Заказчик без должности и ФИО",
+    "coverage": "missing"
+  },
+  {
+    "id": "PD-009",
+    "section": "Обложка и титул",
+    "comments": [
+      12
+    ],
+    "requirement": "Том — Times New Roman 14 пт, жирный",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.volume_rows",
+      "check_pd.covers"
+    ]
+  },
+  {
+    "id": "PD-010",
+    "section": "Обложка и титул",
+    "comments": [
+      13
+    ],
+    "requirement": "Инициалы перед полной фамилией",
+    "coverage": "missing"
+  },
+  {
+    "id": "PD-011",
+    "section": "Служебные страницы",
+    "comments": [
+      27
+    ],
+    "requirement": "«Список исполнителей» — стиль «Введение»",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.layout",
+      "check_pd.template_executor_block"
+    ]
+  },
+  {
+    "id": "PD-012",
+    "section": "Служебные страницы",
+    "comments": [
+      42
+    ],
+    "requirement": "«Содержание» — стиль «Введение»",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.layout",
+      "check_pd.toc"
+    ]
+  },
+  {
+    "id": "PD-013",
+    "section": "Служебные страницы",
+    "comments": [
+      47
+    ],
+    "requirement": "«Перечень приложений» — стиль «Введение»",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.layout"
+    ]
+  },
+  {
+    "id": "PD-014",
+    "section": "Служебные страницы",
+    "comments": [
+      49
+    ],
+    "requirement": "Сохранить ширины колонок перечня приложений",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.tables"
+    ]
+  },
+  {
+    "id": "PD-015",
+    "section": "Служебные страницы",
+    "comments": [
+      50
+    ],
+    "requirement": "Шапка перечня приложений — «Таблица шапка», белый фон темнее на 15%",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.tables",
+      "check_pd.data_table_format"
+    ]
+  },
+  {
+    "id": "PD-016",
+    "section": "Служебные страницы",
+    "comments": [
+      51
+    ],
+    "requirement": "Заглавные русские буквы с А без Ё, З, Й, О, Ч, Ъ, Ы, Ь. Затем арабские цифры",
+    "coverage": "partial",
+    "handlers": [
+      "template_specific",
+      "template_specific.appendix_sequence",
+      "template_specific.appendix_renumbering"
+    ]
+  },
+  {
+    "id": "PD-017",
+    "section": "Служебные страницы",
+    "comments": [
+      52
+    ],
+    "requirement": "Строки перечня приложений — «Таблица текст»",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.tables"
+    ]
+  },
+  {
+    "id": "PD-018",
+    "section": "Служебные страницы",
+    "comments": [
+      53
+    ],
+    "requirement": "На листах А, Б, В не дублировать названия, сохранить порядок А → Б → В",
+    "coverage": "partial",
+    "handlers": [
+      "template_specific.order_appendix_sheets",
+      "template_specific.appendices"
+    ]
+  },
+  {
+    "id": "PD-019",
+    "section": "Служебные страницы",
+    "comments": [
+      58
+    ],
+    "requirement": "Фиксированные ширины перечня графической части",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.graphic_table_geometry",
+      "check_pd.tables"
+    ]
+  },
+  {
+    "id": "PD-020",
+    "section": "Служебные страницы",
+    "comments": [
+      59
+    ],
+    "requirement": "Шапка перечня графической части — «Таблица шапка», затемнение 15%",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.graphic_table_geometry",
+      "check_pd.data_table_format"
+    ]
+  },
+  {
+    "id": "PD-021",
+    "section": "Служебные страницы",
+    "comments": [
+      60
+    ],
+    "requirement": "Разрешено удалить строку подраздела, когда группировка чертежей не нужна",
+    "coverage": "missing"
+  },
+  {
+    "id": "PD-022",
+    "section": "Служебные страницы",
+    "comments": [
+      61
+    ],
+    "requirement": "«Таблица текст», слова «Лист» и «Масштаб» полностью",
+    "coverage": "partial",
+    "handlers": [
+      "template_specific.graphic_register",
+      "check_pd.data_table_format"
+    ]
+  },
+  {
+    "id": "PD-023",
+    "section": "Служебные страницы",
+    "comments": [
+      66,
+      74
+    ],
+    "requirement": "Информация об исполнителе и справка о соответствии — «Введение»",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.layout",
+      "check_pd.info_layout"
+    ]
+  },
+  {
+    "id": "PD-024",
+    "section": "Служебные страницы",
+    "comments": [
+      68,
+      75
+    ],
+    "requirement": "Текст информации и справки — «Основной»",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.info_layout",
+      "check_pd.certificate_signature",
+      "check_pd.narrative_styles"
+    ]
+  },
+  {
+    "id": "PD-025",
+    "section": "Текст и ссылки",
+    "comments": [
+      80
+    ],
+    "requirement": "Введение — «Введение», одна пустая строка до текста",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.heading_gap",
+      "check_pd.layout"
+    ]
+  },
+  {
+    "id": "PD-026",
+    "section": "Текст и ссылки",
+    "comments": [
+      93
+    ],
+    "requirement": "«Заголовок», одна пустая строка между заголовком, подзаголовком и текстом",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.heading_gap",
+      "check_pd.layout"
+    ]
+  },
+  {
+    "id": "PD-027",
+    "section": "Текст и ссылки",
+    "comments": [
+      98,
+      113
+    ],
+    "requirement": "Второй уровень — «Подзаголовок (2 ур)»",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.catalog",
+      "check_pd.layout"
+    ]
+  },
+  {
+    "id": "PD-028",
+    "section": "Текст и ссылки",
+    "comments": [
+      114
+    ],
+    "requirement": "Обычный абзац — «Основной»",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.text_style_fidelity",
+      "check_pd.narrative_styles"
+    ]
+  },
+  {
+    "id": "PD-029",
+    "section": "Текст и ссылки",
+    "comments": [
+      81,
+      99,
+      103,
+      104
+    ],
+    "requirement": "Рабочие ссылки на рисунки и таблицы, краткий номер в тексте, корректная цель",
+    "coverage": "partial",
+    "handlers": [
+      "layout_repairs.create_plain_references",
+      "layout_repairs.repair_references",
+      "check_pd.verify_links"
+    ]
+  },
+  {
+    "id": "PD-030",
+    "section": "Текст и ссылки",
+    "comments": [
+      81
+    ],
+    "requirement": "Слово «рисунок» в тексте полностью",
+    "coverage": "missing"
+  },
+  {
+    "id": "PD-031",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      82,
+      100
+    ],
+    "requirement": "Центрировать рисунок",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.figure_layout"
+    ]
+  },
+  {
+    "id": "PD-032",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      84,
+      102
+    ],
+    "requirement": "Подпись строго под рисунком, стиль «Рисунок»",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.figure_layout"
+    ]
+  },
+  {
+    "id": "PD-033",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      102
+    ],
+    "requirement": "Автоматический номер рисунка Х.1 от раздела",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.merge_numbering",
+      "check_pd.figure_layout",
+      "layout_repairs.caption_targets"
+    ]
+  },
+  {
+    "id": "PD-034",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      86,
+      106
+    ],
+    "requirement": "Название таблицы — стиль «Таблица»",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.table_caption_styles"
+    ]
+  },
+  {
+    "id": "PD-035",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      106
+    ],
+    "requirement": "Автоматический номер таблицы Х.1 от раздела",
+    "coverage": "partial",
+    "handlers": [
+      "layout_repairs.fix_restarted_table_numbers",
+      "check_pd.merge_numbering"
+    ]
+  },
+  {
+    "id": "PD-036",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      87,
+      107
+    ],
+    "requirement": "Шапка таблицы — «Таблица шапка», затемнение 15%",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.first_header_rows",
+      "check_pd.data_table_format"
+    ]
+  },
+  {
+    "id": "PD-037",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      88,
+      108
+    ],
+    "requirement": "Данные в таблице — «Таблица текст»",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.data_table_format"
+    ]
+  },
+  {
+    "id": "PD-038",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      108
+    ],
+    "requirement": "Прочерки в пустых ячейках данных",
+    "coverage": "missing"
+  },
+  {
+    "id": "PD-039",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      116,
+      117
+    ],
+    "requirement": "Строка номеров граф при переходе страницы или шапке свыше четырёх строк",
+    "coverage": "partial",
+    "handlers": [
+      "layout_repairs.add_number_row",
+      "layout_repairs.split_continuations"
+    ]
+  },
+  {
+    "id": "PD-040",
+    "section": "Рисунки и таблицы",
+    "comments": [
+      116,
+      117
+    ],
+    "requirement": "Разрыв и надпись «Продолжение таблицы …» на следующем листе",
+    "coverage": "partial",
+    "handlers": [
+      "layout_repairs.split_continuations",
+      "layout_repairs.verify_continuations"
+    ]
+  },
+  {
+    "id": "PD-041",
+    "section": "Формулы и единицы",
+    "comments": [
+      119
+    ],
+    "requirement": "Проверка требований ГОСТ 21.301-2014 п. 6.4 и ГОСТ 2.105 пп. 4.2.15–4.2.18",
+    "coverage": "missing"
+  },
+  {
+    "id": "PD-042",
+    "section": "Формулы и единицы",
+    "comments": [
+      120
+    ],
+    "requirement": "Стиль «Формула», номер справа на уровне формулы в скобках",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.structural_roles",
+      "check_pd.formula_layout"
+    ]
+  },
+  {
+    "id": "PD-043",
+    "section": "Формулы и единицы",
+    "comments": [
+      120
+    ],
+    "requirement": "Отдельный автоматический счётчик формул по разделам, вид (2.1)",
+    "coverage": "missing"
+  },
+  {
+    "id": "PD-044",
+    "section": "Формулы и единицы",
+    "comments": [
+      121
+    ],
+    "requirement": "Между числом и единицей — неразрывный пробел",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.nonbreaking_units"
+    ]
+  },
+  {
+    "id": "PD-045",
+    "section": "Завершающие разделы",
+    "comments": [
+      127
+    ],
+    "requirement": "Список использованных материалов — «Введение», отступ в одну строку",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd",
+      "check_pd.layout"
+    ]
+  },
+  {
+    "id": "PD-046",
+    "section": "Завершающие разделы",
+    "comments": [
+      128
+    ],
+    "requirement": "Список источников, маркер и текст 0 см, после номера пробел, абзац 1,25 см",
+    "coverage": "partial",
+    "handlers": [
+      "check_pd.bibliography_rows",
+      "check_pd.bibliography"
+    ]
+  },
+  {
+    "id": "PD-047",
+    "section": "Завершающие разделы",
+    "comments": [
+      133
+    ],
+    "requirement": "Разделитель «Приложения» — «Введение», интервал до 300 пт",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.layout"
+    ]
+  },
+  {
+    "id": "PD-048",
+    "section": "Завершающие разделы",
+    "comments": [
+      138
+    ],
+    "requirement": "Листы приложений — стиль «Приложения»",
+    "coverage": "implemented",
+    "handlers": [
+      "template_specific.appendices"
+    ]
+  },
+  {
+    "id": "PD-049",
+    "section": "Завершающие разделы",
+    "comments": [
+      143
+    ],
+    "requirement": "«Графическая часть» — «Введение», перед заголовком 300 пт",
+    "coverage": "implemented",
+    "handlers": [
+      "check_pd.layout"
+    ]
+  },
+  {
+    "id": "PD-050",
+    "section": "Завершающие разделы",
+    "comments": [
+      143
+    ],
+    "requirement": "Сквозные номера чертежей справа вверху",
+    "coverage": "partial",
+    "handlers": [
+      "template_specific.graphic_sections",
+      "template_specific.paginate_graphics"
+    ]
+  },
+  {
+    "id": "PD-051",
+    "section": "Завершающие разделы",
+    "comments": [
+      148
+    ],
+    "requirement": "Таблица регистрации изменений при ответе экспертизе",
+    "coverage": "missing"
+  },
+  {
+    "id": "PD-052",
+    "section": "Завершающие разделы",
+    "comments": [
+      149
+    ],
+    "requirement": "Зафиксировать высоту строк и ширину граф таблицы регистрации изменений",
+    "coverage": "missing"
+  },
+  {
+    "id": "PD-053",
+    "section": "Завершающие разделы",
+    "comments": [
+      150
+    ],
+    "requirement": "Прочерки в пустых ячейках регистрации изменений",
+    "coverage": "missing"
+  }
+]

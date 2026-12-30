@@ -13,6 +13,11 @@ import release_pd as gate
 import toc_repair
 import layout_repairs
 import template_specific
+import visual_pd
+import pd_vision
+import pd_geometry
+import pd_table_fit
+import pd_audit
 from release_pd import pdf_checks, render
 
 SOFFICE = shutil.which("soffice")
@@ -92,6 +97,18 @@ def get_job(job_id):
         return job if job and job["owner"] == request.headers.get("X-Auth-User") else None
 
 
+@app.get("/pd/api/vision/history")
+def vision_history():
+    owner = request.headers.get("X-Auth-User")
+    if not owner:
+        return {"error": "Войдите в портал."}, 401
+    prune_jobs()
+    with jobs_lock:
+        reports = [job["vision_report"] for job in reversed(jobs.values())
+                   if job["owner"] == owner and job.get("vision_report")]
+    return {"reports": reports}, 200, {"Cache-Control": "private, no-store"}
+
+
 @app.get("/pd/api/jobs/<uuid:job_id>/download")
 def download(job_id):
     job = get_job(job_id.hex)
@@ -109,6 +126,11 @@ def preview(job_id, number):
     job = get_job(job_id.hex)
     if not job or not 1 <= number <= job["pages"]:
         return {"error": "Страница недоступна."}, 404
+    with visual_pd.PDF_LOCK:
+        return preview_image(job, number)
+
+
+def preview_image(job, number):
     from io import BytesIO
     import pypdfium2
     pdf = pypdfium2.PdfDocument(job["pdf"])
@@ -179,7 +201,7 @@ def check():
     with active_lock:
         if active_check is not None:
             return {"error": "Уже выполняется проверка документа. Состояние показано рядом с кнопкой."}, 429
-        current = {"id": str(uuid4()), "owner": owner, "file": upload.filename,
+        current = {"vision": request.form.get("vision") == "1", "id": str(uuid4()), "owner": owner, "file": upload.filename,
                    "started": time.monotonic(), "stage": "Чтение документа", "step": "template", "cancel": Event()}
         active_check = current
         completed_checks.pop(owner, None)
@@ -339,48 +361,81 @@ def process_check(current, directory):
             findings.append(core.Finding("Продолжение таблицы", "Ранее оформленные таблицы",
                                         f"Повторных коротких шапок: {trimmed_headers}",
                                         "В продолжениях оставлены подпись и номера граф", "исправлено"))
-        checkpoint("tables", "Разбивка таблиц по страницам")
-        planned = work / "numbered-headers.docx"
-        prepared = layout_repairs.split_continuations(candidate, pdf, planned, prepare=True)
-        if prepared:
-            candidate = planned
-            pdf = render_candidate(candidate)
-        split = work / "continuations.docx"
-        continuations = layout_repairs.split_continuations(candidate, pdf, split)
-        if continuations:
-            candidate = split
-            pdf = render_candidate(candidate)
-            for label, number, count, anchor in continuations:
-                findings.append(core.Finding("Продолжение таблицы", label, "Разбивка на нескольких листах",
-                                            ("Подпись и номера граф повторяются при переходе. Полная шапка повторяется при наличии более четырёх строк." if count < 0
-                                             else f"Добавлены подписи и номера граф: {count}. Полная шапка повторяется при наличии более четырёх строк."), "исправлено"))
-        records = continuations + [(label, number, 0, anchor) for label, number, _, anchor in prepared
-                                   if number not in {record[1] for record in continuations}]
-        initial_errors = layout_repairs.verify_continuations(pdf, records, candidate) if records else []
-        early_errors.extend(initial_errors)
-        checkpoint("contents", "Сверка страниц оглавления")
-        numbered = work / "numbered.docx"
-        changed, unmatched = toc_repair.page_numbers(candidate, pdf, numbered)
-        still_changed = 0
-        if changed:
-            candidate = numbered
-            pdf = render_candidate(candidate)
-            still_changed, unmatched = toc_repair.page_numbers(candidate, pdf)
-            findings.append(core.Finding("Номера страниц", "Оглавление", f"Устаревших номеров: {changed}",
-                                        "Обновлены по фактическому расположению заголовков.", "исправлено"))
-        if unmatched:
-            findings.append(core.Finding("Номера страниц", "Оглавление", f"Не удалось подтвердить записей: {len(unmatched)}",
-                                        "; ".join(unmatched[:4]), "не проверено"))
-        if unmatched:
-            early_errors.append(f"Не подтверждены номера страниц в оглавлении и перечнях — {len(unmatched)}.")
-        checkpoint("release", "Проверка итоговой вёрстки")
-        result = pdf_checks(pdf, candidate, check_cancel=check_cancel)
-        if still_changed:
-            result["errors"].append("После обновления оглавления изменилась вёрстка.")
-        result["errors"].extend(layout_repairs.verify(pdf, names, sizes))
-        continuation_errors = (layout_repairs.verify_continuations(pdf, records, candidate)
-                               if changed and records else initial_errors)
-        result["errors"].extend(continuation_errors)
+        checkpoint("tables", "Проверка ширины таблиц по полям разделов")
+        fitted = work / "fitted.docx"
+        resized = pd_table_fit.fit(candidate, fitted)
+        # Reflow before splitting tables. If the narrower grid compromises layout,
+        # rebuild once from the untouched source, including its original render.
+        baseline = candidate, pdf, findings.copy(), early_errors.copy()
+        while True:
+            try:
+                if resized:
+                    candidate, pdf = fitted, render_candidate(fitted)
+                checkpoint("tables", "Разбивка таблиц по страницам")
+                planned = work / "numbered-headers.docx"
+                prepared = layout_repairs.split_continuations(candidate, pdf, planned, prepare=True)
+                if prepared:
+                    candidate = planned
+                    pdf = render_candidate(candidate)
+                split = work / "continuations.docx"
+                continuations = layout_repairs.split_continuations(candidate, pdf, split)
+                if continuations:
+                    candidate = split
+                    pdf = render_candidate(candidate)
+                    for label, number, count, anchor in continuations:
+                        findings.append(core.Finding("Продолжение таблицы", label, "Разбивка на нескольких листах",
+                                                    ("Подпись и номера граф повторяются при переходе. Полная шапка повторяется при наличии более четырёх строк." if count < 0
+                                                     else f"Добавлены подписи и номера граф: {count}. Полная шапка повторяется при наличии более четырёх строк."), "исправлено"))
+                records = continuations + [(label, number, 0, anchor) for label, number, _, anchor in prepared
+                                           if number not in {record[1] for record in continuations}]
+                checkpoint("visual", "Проверка заполнения листов и разрывов таблиц")
+                def verify_trial(path, doc):
+                    return (layout_repairs.verify(path, names, sizes)
+                            or layout_repairs.verify_continuations(path, records, doc)
+                            or pdf_checks(path, doc, check_cancel=check_cancel)["errors"])
+
+                candidate, pdf, moved, issues = visual_pd.assess(
+                    candidate, pdf, work, render_candidate, check_cancel, verify_trial)
+                initial_errors = layout_repairs.verify_continuations(pdf, records, candidate) if records else []
+                early_errors.extend(initial_errors)
+                checkpoint("contents", "Сверка страниц оглавления")
+                numbered = work / "numbered.docx"
+                changed, unmatched = toc_repair.page_numbers(candidate, pdf, numbered)
+                still_changed = 0
+                if changed:
+                    candidate = numbered
+                    pdf = render_candidate(candidate)
+                    still_changed, unmatched = toc_repair.page_numbers(candidate, pdf)
+                    findings.append(core.Finding("Номера страниц", "Оглавление", f"Устаревших номеров: {changed}",
+                                                "Обновлены по фактическому расположению заголовков.", "исправлено"))
+                if unmatched:
+                    findings.append(core.Finding("Номера страниц", "Оглавление", f"Не удалось подтвердить записей: {len(unmatched)}",
+                                                "; ".join(unmatched[:4]), "не проверено"))
+                if unmatched:
+                    early_errors.append(f"Не подтверждены номера страниц в оглавлении и перечнях — {len(unmatched)}.")
+                checkpoint("release", "Проверка итоговой вёрстки")
+                geometry, ranked = [], []
+                def inspect_pages(pages):
+                    geometry.extend(pd_geometry.catalogue(pages, check_cancel))
+                    if current.get("vision"):
+                        ranked.extend(pd_audit.rank_sheets(pages, check_cancel))
+
+                result = pdf_checks(pdf, candidate, check_cancel=check_cancel, inspect_pages=inspect_pages)
+                if still_changed:
+                    result["errors"].append("После обновления оглавления изменилась вёрстка.")
+                result["errors"].extend(layout_repairs.verify(pdf, names, sizes))
+                continuation_errors = (layout_repairs.verify_continuations(pdf, records, candidate)
+                                       if changed and records else initial_errors)
+                result["errors"].extend(continuation_errors)
+                if not resized or not (result["errors"] or early_errors or geometry):
+                    break
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+                if not resized:
+                    raise
+                app.logger.warning("Table width trial failed, restoring original layout")
+            candidate, pdf, findings, early_errors = baseline
+            resized = []
+            checkpoint("tables", "Повторная проверка с исходной шириной таблиц")
         if not continuation_errors:
             repaired = {label for label, _, _, _ in continuations}
             findings = [f for f in findings if f.rule != "Продолжение таблицы"
@@ -390,6 +445,49 @@ def process_check(current, directory):
             findings = [f for f in findings if f.rule != "Размещение титульных страниц"]
             findings.append(core.Finding("Обложка и титул", "Листы 1 и 2", "Проверка по PDF",
                                         "Город и год на соответствующих страницах.", "соответствует"))
+        pages = visual_pd.scan(pdf, check_cancel)
+        if changed:
+            with ZipFile(candidate) as z:
+                issues = visual_pd.pending(core.read(z, core.MAIN), core.styles(core.read(z, core.STYLES)), pages)
+        for change in resized:
+            key = layout_repairs.norm(change["label"])
+            matches = [i for i, (text, _) in enumerate(pages, 1)
+                       if key and key in layout_repairs.norm(text)
+                       and "таблица" in layout_repairs.norm(text).partition(key)[0][-30:]]
+            widths = f"{change['before_mm']:g} → {change['after_mm']:g}".replace(".", ",")
+            message = f"«{change['label']}». Ширина по полям раздела {widths} мм."
+            moved.append(dict(kind="width", message=message, page=matches[0] if len(matches) == 1 else None))
+            findings.append(core.Finding("Ширина таблицы", change["label"], "Сетка шире рабочей области",
+                                         message, "исправлено"))
+        issues.extend(geometry)
+        issues, local_ok = pd_audit.separate_ends(candidate, pages, issues)
+        requests = issues + pd_audit.select(issues, ranked, local_ok)
+        if current.get("vision") and requests:
+            checkpoint("release", "Проверка спорных мест и сложных листов с ИИ")
+        ai = pd_vision.review(pdf, requests, current.get("vision"), check_cancel, result["pages"],
+                              filename=current["file"], progress=lambda msg: checkpoint("release", msg))
+        issues, model_ok, unchecked = pd_audit.classify(requests)
+        if any(i.get("verdict") == "issue" for i in issues) and not (result["errors"] or early_errors):
+            checkpoint("release", "Сверка предложений ИИ с документом и проверка переносов")
+
+            def verify_ai(path, doc):
+                detected = []
+                checked = pdf_checks(path, doc, check_cancel=check_cancel,
+                                     inspect_pages=lambda ps: detected.extend(pd_geometry.catalogue(ps, check_cancel)))
+                return (checked["errors"] or any(item not in geometry for item in detected)
+                        or layout_repairs.verify(path, names, sizes)
+                        or layout_repairs.verify_continuations(path, records, doc)
+                        or any(toc_repair.page_numbers(doc, path)))
+
+            try:
+                candidate, pdf, fixes = pd_audit.repair(
+                    candidate, pdf, pages, requests + local_ok, work, render_candidate, check_cancel, verify_ai)
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+                app.logger.warning("Visual repair trial failed, retaining verified result")
+                fixes = []
+                ai["message"] += " Пробная вёрстка не завершилась. Сохранена предыдущая версия."
+            moved.extend(fixes)
+            issues = [item for item in issues if not item.get("repaired")]
         checkpoint("release", "Подготовка результата")
         with ZipFile(candidate) as final_docx:
             still_broken = core.broken_link_names(core.read(final_docx,core.MAIN))
@@ -417,6 +515,8 @@ def process_check(current, directory):
                     jobs.pop(next(iter(jobs)))["directory"].cleanup()
                 jobs[job_id.hex] = {
                     "directory": directory, "owner": current["owner"],
+                    "vision_report": ({"file": current["file"], "time": int(time.time()), "ai": ai}
+                                      if current.get("vision") else None),
                     "created": time.monotonic(), "pdf": pdf, "pages": result["pages"],
                     "filename": Path(current["file"]).stem + " — оформление КДФП.docx",
                     "candidate": candidate,
@@ -427,6 +527,8 @@ def process_check(current, directory):
             review_data["download"] = f"/pd/api/jobs/{job_id}/download"
         return {
             **review_data,
+            "visual": {"fixed": moved, "issues": issues, "ai": ai,
+                       "accepted": local_ok + model_ok, "unchecked": unchecked},
             "file": current["file"], "pages": result["pages"],
             "findings": [core.asdict(f) for f in findings],
             "errors": result["errors"],

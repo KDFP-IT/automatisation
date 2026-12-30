@@ -2,6 +2,33 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 const file = ref(null)
+const vision = ref(false)
+const verdicts = { ok: 'ИИ считает вёрстку допустимой', issue: 'ИИ заметил проблему', uncertain: 'ИИ не уверен' }
+const visual = computed(() => result.value?.visual)
+const reports = ref([])
+const historyError = ref('')
+const historyLoading = ref(false)
+async function showHistory(event) {
+  if (!event.target.open || historyLoading.value) return
+  historyLoading.value = true
+  historyError.value = ''
+  reports.value = []
+  try {
+    const response = await fetch('/pd/api/vision/history', { cache: 'no-store' })
+    if (!response.ok) throw new Error()
+    reports.value = (await response.json()).reports
+  } catch {
+    historyError.value = 'Не удалось получить историю. Закройте и снова откройте список.'
+  } finally {
+    historyLoading.value = false
+  }
+}
+function tokenLabel(tokens) {
+  const labels = { input: 'вход', output: 'выход', reasoning: 'из них на анализ', total: 'всего' }
+  const counts = Object.entries(labels).filter(([key]) => tokens[key] != null)
+  return counts.length ? 'Токены · ' + counts.map(([key, text]) => text + ' ' + tokens[key]).join(' · ')
+    : 'Сервис не вернул расход токенов'
+}
 const busy = ref(false)
 const elapsed = ref(0)
 const active = ref(null)
@@ -93,6 +120,7 @@ async function runCheck() {
   if (!file.value || occupied.value) return
   const body = new FormData()
   body.append('document', file.value)
+  if (vision.value) body.append('vision', '1')
   busy.value = true
   stopped.value = false
   elapsed.value = 0
@@ -136,7 +164,8 @@ const checks = [
   ['template', 'Шаблон и оформление', 'Стили, шрифты, заголовки, списки, заливки таблиц, подписи рисунков и формулы.'],
   ['titles', 'Титулы и служебные страницы', 'Обложка, титульный лист, таблица изменений, сведения и список исполнителей.'],
   ['references', 'Нумерация и ссылки', 'Номера таблиц и цели перекрёстных ссылок.'],
-  ['tables', 'Разбивка таблиц', 'Переносы, шапки и номера граф на листах продолжения.'],
+  ['tables', 'Разбивка таблиц', 'Ширина по полям раздела, переносы, шапки и номера граф на листах продолжения.'],
+  ['visual', 'Визуальный контроль', 'Заполнение листов, переносы, выход таблиц за поля, наложение текста и обрезка строк.'],
   ['contents', 'Оглавление', 'Сверка номеров страниц с расположением заголовков.'],
   ['release', 'Итоговая проверка', 'Границы страниц, колонтитулы и предпросмотр документа.'],
 ]
@@ -159,6 +188,12 @@ const activeStep = computed(() => checks.findIndex(([id]) => id === active.value
           <UIcon name="i-lucide-upload" class="size-6 text-primary" />
           <span class="max-w-full break-all font-semibold">{{ file?.name || 'Выбрать файл DOCX' }}</span>
           <span class="text-sm text-muted">{{ file ? 'Нажмите, чтобы выбрать другой файл' : 'или перетащите один файл сюда' }}</span>
+        </label>
+        <label class="mt-4 flex items-start gap-3 text-sm">
+          <input v-model="vision" type="checkbox" class="mt-1 size-4 accent-primary" :disabled="occupied">
+          <span><strong>Уточнить спорные места с ИИ</strong>
+            <span class="mt-1 block text-muted">Отправим в корпоративный Open WebUI до трёх спорных или сложных листов с соседними страницами. ИИ также проверит выборочные листы без замечаний. Перенос названия или строки таблицы применим только после повторной проверки вёрстки.</span>
+          </span>
         </label>
         <template #footer>
           <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -251,8 +286,66 @@ const activeStep = computed(() => checks.findIndex(([id]) => id === active.value
           </div>
         </section>
         <section class="min-w-0">
+          <div v-if="visual" class="mb-5 rounded-lg border border-default p-4 text-sm">
+            <h3 class="flex items-center gap-2 text-base font-semibold"><UIcon name="i-lucide-scan-eye" class="size-5 text-primary" />Визуальный контроль</h3>
+            <p class="my-2">Листов {{ result.pages }} · Исправлено {{ visual.fixed.length }} · Проверить {{ visual.issues.length }}</p>
+            <div class="rounded-md bg-muted p-3" role="status">
+              <strong>ИИ {{ visual.ai.model }} · Запросов {{ visual.ai.attempted }} · Ответов {{ visual.ai.received ?? visual.ai.answered }} · Заключений {{ visual.ai.answered }}</strong>
+              <p class="mt-1 text-muted">{{ visual.ai.message }}</p>
+              <details :key="result.job" class="mt-2" @toggle="showHistory">
+                <summary class="cursor-pointer font-semibold text-primary">Ответы ИИ и расход токенов</summary>
+                <p class="mt-2 text-xs text-muted">Ваши недавние проверки с ИИ на этом портале. Доступны до 30 минут.</p>
+                <p v-if="historyLoading" class="mt-2">Загружаем отчёты…</p>
+                <p v-else-if="historyError" class="mt-2">{{ historyError }}</p>
+                <p v-else-if="!reports.length" class="mt-2">Сохранённых отчётов нет.</p>
+                <details v-for="(report, index) in reports" :key="report.time" :open="index === 0" class="mt-2 border-t border-default pt-2">
+                  <summary class="cursor-pointer break-words font-semibold">{{ new Date(report.time * 1000).toLocaleTimeString('ru-RU') }} · {{ report.file }}</summary>
+                  <p class="mt-1 break-words text-xs text-muted">{{ report.ai.model }} · Запросов {{ report.ai.attempted }} · Заключений {{ report.ai.answered }}</p>
+                  <p v-if="!report.ai.attempts.length" class="mt-1">{{ report.ai.message }}</p>
+                  <div v-for="(attempt, j) in report.ai.attempts" :key="j" class="mt-2 rounded-md bg-default p-3">
+                    <strong>Лист {{ attempt.page }} · {{ attempt.attempt === 1 ? 'Первый запрос' : 'Повтор' }}</strong>
+                    <p class="my-1 text-xs text-muted">Лимит {{ attempt.limit }} · {{ tokenLabel(attempt.tokens) }}</p>
+                    <p class="break-words">{{ attempt.finding }}</p>
+                    <p v-if="attempt.error" class="mt-2 font-semibold">{{ attempt.error }}</p>
+                    <p v-if="attempt.reason" class="mt-2 break-words">{{ verdicts[attempt.status] }}. {{ attempt.reason }}</p>
+                    <details v-if="attempt.answer" class="mt-2">
+                      <summary class="cursor-pointer text-primary">Полный ответ модели</summary>
+                      <p class="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words text-sm">{{ attempt.answer }}</p>
+                    </details>
+                  </div>
+                </details>
+              </details>
+            </div>
+            <div v-for="(item, i) in [...visual.fixed, ...visual.issues]" :key="i" class="mt-3 border-t border-default pt-2">
+              <strong v-if="!item.page">Исправлено · ширина таблицы</strong>
+              <button v-else type="button" class="cursor-pointer font-semibold text-primary underline" @click="page = item.to || item.page">
+                {{ item.kind === 'width' ? 'Исправлено · ширина таблицы на листе ' + item.page : item.to ? 'Исправлено · лист ' + item.page + ' → ' + item.to : item.last ? 'Проверить листы ' + item.page + '–' + item.last : 'Проверить лист ' + item.page }}
+              </button>
+              <p>{{ item.message }} {{ item.to && item.source !== 'verified' ? (item.kind === 'list' ? 'Пункт перенесён целиком.' : 'Заголовок перенесён к данным.') : '' }}</p>
+              <p v-if="item.source === 'verified'" class="mt-1 font-semibold">По замечанию ИИ · перенос проверен повторно</p>
+              <p v-if="item.verdict" class="mt-1 text-muted">{{ item.last ? 'Лист ' + item.page + '. ' : '' }}{{ verdicts[item.verdict] }}. {{ item.reason }}</p>
+              <p v-else-if="item.ai_error" class="mt-1 text-muted">{{ item.ai_error }}</p>
+              <p v-if="item.verdict === 'issue' && !item.to" class="mt-1">Правка не применена. Сверьте лист в предпросмотре.</p>
+            </div>
+            <details v-if="visual.accepted?.length" :key="'ok-' + result.job" class="mt-3 border-t border-default pt-2">
+              <summary class="cursor-pointer font-semibold text-primary">Допустимое оформление ({{ visual.accepted.length }})</summary>
+              <div v-for="(item, i) in visual.accepted" :key="i" class="mt-2">
+                <button type="button" class="cursor-pointer font-semibold text-primary underline" @click="page = item.page">
+                  Лист {{ item.page }} · {{ item.source === 'structure' ? 'Структура Word' : item.kind === 'audit' ? 'Независимая проверка ИИ' : 'Проверка замечания с ИИ' }}
+                </button>
+                <p>{{ item.reason || item.message }}</p>
+              </div>
+            </details>
+            <details v-if="visual.unchecked?.length" :key="'skip-' + result.job" class="mt-3 border-t border-default pt-2">
+              <summary class="cursor-pointer font-semibold">Выборочные листы без заключения ИИ ({{ visual.unchecked.length }})</summary>
+              <p v-for="item in visual.unchecked" :key="item.page" class="mt-2">
+                <button type="button" class="cursor-pointer text-primary underline" @click="page = item.page">Лист {{ item.page }}</button>
+                · {{ item.ai_error || visual.ai.message }}
+              </p>
+            </details>
+          </div>
           <h3 class="font-semibold">Замечания и непроверенные пункты</h3>
-          <p v-if="!result.errors.length && !blockers.length" class="mt-2 text-sm text-muted">Замечаний нет.</p>
+          <p v-if="!result.errors.length && !blockers.length" class="mt-2 text-sm text-muted">Других замечаний нет.</p>
           <ul v-if="result.errors.length" class="mt-2 list-disc space-y-1 pl-5 text-sm text-error">
             <li v-for="problem in result.errors" :key="problem">{{ problem }}</li>
           </ul>

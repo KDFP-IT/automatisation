@@ -15,6 +15,8 @@ from zipfile import ZipFile
 
 from lxml import etree as ET
 
+import pd_profile as profile
+
 VERSION = "1.4.0"
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "assets" / "КДФП_Шаблон_(ПД).docx"
@@ -30,10 +32,9 @@ ORDER = ("pStyle keepNext keepLines pageBreakBefore framePr widowControl numPr s
          "autoSpaceDE autoSpaceDN bidi adjustRightInd snapToGrid spacing ind contextualSpacing "
          "mirrorIndents suppressOverlap jc textDirection textAlignment textboxTightWrap "
          "outlineLvl divId cnfStyle rPr sectPr pPrChange").split()
-SERVICE = ("СОДЕРЖАНИЕ", "ИНФОРМАЦИЯ ОБ ИСПОЛНИТЕЛЕ", "СПРАВКА О СООТВЕТСТВИИ",
-           "ВВЕДЕНИЕ", "СПИСОК ИСПОЛЬЗУЕМЫХ МАТЕРИАЛОВ")
-REGISTERS = ("ПЕРЕЧЕНЬ ПРИЛОЖЕНИЙ", "ПЕРЕЧЕНЬ ГРАФИЧЕСКОЙ ЧАСТИ")
-BODY_HEADS = {"Ctrl1", "2Ctrl2", "3Ctrl3", "4Ctrl4"}
+SERVICE = profile.SERVICE
+REGISTERS = profile.REGISTERS
+BODY_HEADS = set(profile.LEVELS)
 COMPANY = re.compile(r"АКЦИОНЕРНОЕ ОБЩЕСТВО(?=\s*«КУЗБАССДОРФОНДПРОЕКТ»)|КУЗБАССДОРФОНДПРОЕКТ")
 REPLACEMENTS = {"АКЦИОНЕРНОЕ ОБЩЕСТВО": "Акционерное общество",
                 "КУЗБАССДОРФОНДПРОЕКТ": "Кузбассдорфондпроект"}
@@ -267,6 +268,27 @@ class Check:
         self.findings.append(Finding(rule, where, before, expected, status))
 
 
+def contextual_role(p, text):
+    """Only direct prose. Leave displays, field results and protected content intact."""
+    if not text or p.getparent().tag != w("body") or xp(p,
+            "./w:pPr/w:sectPr|.//w:vanish|.//w:object|.//w:drawing|.//w:pict|.//w:tab"
+            "|.//w:color[@w:val='FFFFFF']|.//*[local-name()='oMathPara']"):
+        return None
+    math = xp(p, "./*[local-name()='oMath']")
+    fields = xp(p, ".//w:instrText/text()|.//w:fldSimple/@w:instr")
+    if fields and not all(re.match(r"^\s*(CITATION|REF|NOTEREF)\s", code, re.I) for code in fields):
+        return None
+    if math or fields:
+        if profile.prose(text) and not text.isupper() and not profile.CAPTION.match(text):
+            return "CtrlAlt0"
+        return None
+    if xp(p, ".//w:fldChar|./w:pPr/w:numPr|./w:pPr/w:outlineLvl"):
+        return None
+    if xp(p, "./w:pPr/w:keepNext[not(@w:val='0' or @w:val='false')]|./w:r/w:rPr/w:b[not(@w:val='0' or @w:val='false')]"):
+        return profile.explicit_heading(text)
+    return None
+
+
 def inferred_paragraph_role(paragraph, old, numbering):
     sid = style(paragraph)
     row = one(paragraph, "ancestor::w:tr[1]")
@@ -276,7 +298,7 @@ def inferred_paragraph_role(paragraph, old, numbering):
     if level is None:
         level = inherit(old, sid, "./w:pPr/w:outlineLvl")
     if val(level) in {"0", "1", "2", "3"}:
-        return ("Ctrl1", "2Ctrl2", "3Ctrl3", "4Ctrl4")[int(val(level))]
+        return profile.LEVELS[int(val(level))]
     if level is not None and val(level) != "9":
         return None
 
@@ -308,6 +330,9 @@ def inferred_paragraph_role(paragraph, old, numbering):
 
     if paragraph.getparent().tag != w("body"):
         return None
+    contextual = contextual_role(paragraph, text)
+    if contextual:
+        return contextual
     if xp(paragraph, ".//w:object") or any(
         node.tag.endswith(("}oMath", "}oMathPara")) for node in paragraph.iter()
     ):
@@ -1786,8 +1811,8 @@ def canonical_hidden_reserve(check, tree, sample):
 
 
 
-TABLE_HEADER = "CtrlShift1"
-TABLE_BODY = "CtrlShift2"
+TABLE_HEADER = profile.PROFILE["header"].style
+TABLE_BODY = profile.PROFILE["cell"].style
 CONTINUATION_TITLE = re.compile(r"(Продолжение таблицы)\s*(\d+(?:\.\d+)*)", re.I)
 
 
@@ -1826,10 +1851,37 @@ def column_number_values(row):
     return []
 
 
+def cell_ranges(row):
+    """Half-open logical column intervals, including omitted leading columns."""
+    start = int(one(row, "./w:trPr/w:gridBefore/@w:val", "0"))
+    for cell in row.findall(w("tc")):
+        end = start + max(1, int(one(cell, "./w:tcPr/w:gridSpan/@w:val", "1")))
+        yield start, end, cell
+        start = end
+
+
+def header_children(parent, child):
+    # A horizontal group branches into subheadings, or a vertical heading
+    # continues at the same grid position. Never infer from cell count alone.
+    above = list(cell_ranges(parent))
+    below = list(cell_ranges(child))
+    borders = {x for a, b, _ in below for x in (a, b)}
+    for a, b, cell in above:
+        if one(cell, "./w:tcPr/w:vMerge") is not None and any(
+                (x, y) == (a, b) and xp(c, "./w:tcPr/w:vMerge[not(@w:val='restart')]")
+                for x, y, c in below):
+            return True
+        if len(above) > 1 and a in borders and b in borders and any(a < x < b for x in borders):
+            return True
+    return False
+
+
 def first_header_rows(rows):
     if not rows:
         return set()
     indices = {0}
+    if column_number_values(rows[0]):
+        return indices
     # Some authors select the entire table before enabling "repeat header".
     # Disregard that signal only when data rows provide independent evidence.
     all_repeat = len(rows) > 1 and all(element_on(one(r, "./w:trPr/w:tblHeader")) for r in rows)
@@ -1857,11 +1909,16 @@ def first_header_rows(rows):
                 and any(re.search(r"[А-Яа-яЁёA-Za-z]{4,}", text) for text in values[1:])
                 and any(re.search(r"[А-Яа-яЁёA-Za-z]{4,}", plain(cell)) for cell in next_cells[1:])):
             break
+        if numbered:
+            indices.add(i)
+            break
+        branches = (not numeric_data(row) and not re.fullmatch(r"[0-9]+[.)]?", values[0] if values else "")
+                    and header_children(rows[i-1], row))
         # Complex merged headers may lack repeat flags but end at an existing column-number row.
         next_number_row = any(column_number_values(candidate) for candidate in rows[i+1:5])
         merged_group = i < 4 and next_number_row and any(
             xp(candidate, "./w:tc/w:tcPr/w:vMerge|./w:tc/w:tcPr/w:gridSpan") for candidate in rows[:i+1])
-        if not (featured or numbered or unit_row or merged_header or merged_group):
+        if not (featured or branches or unit_row or merged_header or merged_group):
             break
         indices.add(i)
     return indices
@@ -2166,7 +2223,8 @@ def text_style_fidelity(check, parts, ref):
             else:
                 check.note("Особый фрагмент", paragraph_context(p), "Нет однозначных признаков назначения",
                            "Оставлен стиль «Обычный» без изменения содержимого.", "не проверено")
-        if sid not in BODY_HEADS | {"Ctrl0", "CtrlAlt0", "CtrlAltR", "CtrlAltT"}:
+        role = profile.BY_STYLE.get(sid)
+        if not role or not role.overrides:
             continue
         if not plain(p).strip():
             continue
@@ -2182,7 +2240,10 @@ def text_style_fidelity(check, parts, ref):
         for props in xp(p, "./w:pPr/w:rPr|./w:r/w:rPr|./w:hyperlink/w:r/w:rPr"):
             if one(props,"./w:vertAlign") is not None or one(props,"./w:rStyle/@w:val") not in {None,"a0"}:
                 continue  # preserve superscripts and semantic character styles
-            for key in ("rFonts", "sz", "szCs") + (("b", "bCs", "i", "iCs", "caps", "smallCaps") if heading else ()):
+            font = one(props, "./w:rFonts/@w:ascii", "")
+            if font.lower() in {"symbol", "wingdings", "webdings", "cambria math"} or xp(props, "./w:vanish|../w:sym|../w:instrText"):
+                continue
+            for key in role.overrides:
                 actual = props.find(w(key))
                 if actual is None:
                     continue
@@ -2424,9 +2485,10 @@ def structural_roles(check, parts):
             continue
         target = None
         literal = False
-        if re.match(r"^Таблица\s+\d+(?:\.\d+)*\s*[–—-]", text, re.I) and next_table(p) is not None:
+        caption = profile.CAPTION.match(text)
+        if caption and caption[1].lower() == "таблица" and next_table(p) is not None:
             target, literal = "CtrlAltT", True
-        elif re.match(r"^Рисунок\s+\d+(?:\.\d+)*\s*[–—-]", text, re.I):
+        elif caption and caption[1].lower() == "рисунок":
             prev = neighbor(p, -1)
             while empty_p(prev):
                 prev = neighbor(prev, -1)
@@ -2437,8 +2499,14 @@ def structural_roles(check, parts):
             if level is None and sid in {"1","2","3","4"}:
                 level = str(int(sid)-1)
             if level in {"0","1","2","3"} and not xp(p, ".//w:fldChar|.//w:drawing|.//w:pict"):
-                target = ("Ctrl1","2Ctrl2","3Ctrl3","4Ctrl4")[int(level)]
+                target = profile.LEVELS[int(level)]
                 literal = bool(re.match(r"^\d+(?:\.\d+)*[.)]?\s+",text))
+        if not target and sid in {"", "a", "CtrlAlt0", *BODY_HEADS}:
+            inferred = contextual_role(p, text)
+            if inferred in BODY_HEADS and sid in {"", "a", "CtrlAlt0", inferred}:
+                target, literal = inferred, True
+            elif inferred == "CtrlAlt0" and sid in {"", "a"}:
+                target = inferred
         if not target or (target == sid and (not literal or one(p,"./w:pPr/w:numPr/w:numId/@w:val") == "0")):
             continue
         def apply(p=p, target=target, literal=literal):
@@ -2748,6 +2816,48 @@ def formula_layout(check, parts, ref):
                     "Уравнение по центру, номер справа стилем «ФОРМУЛА»; математическое содержимое и нумерация сохранены",repair)
 
 
+def cover_title_space(check, tree):
+    """Reserve one extra line for Word wrapping in an expanding title row."""
+    tables = xp(tree, "./w:body/w:tbl")[:2]
+    if len(tables) != 2 or "ЗАКАЗЧИК" not in title(tables[1]) or not cover_revision_block(tree):
+        return
+    rows = tables[0].findall(w("tr"))
+    leading = []
+    for row in rows:
+        height = one(row, "./w:trPr/w:trHeight")
+        if height is None or not (val(height) or "").isdigit():
+            return
+        if not empty_cover_spacer(row):
+            if not plain(row).strip() or val(height, "hRule") == "exact" or int(val(height)) <= 2268:
+                return
+            # Estimate long lines at the template width and 16 pt. A tall
+            # enough title cell already absorbs wrapping without moving the date.
+            estimated_lines = (len(flat(plain(row))) + 49) // 50
+            if estimated_lines * 420 <= int(val(height)):
+                return
+            break
+        if val(height, "hRule") != "exact" or xp(row, ".//w:fldChar|.//w:fldSimple"):
+            return
+        leading.append(height)
+    if len(leading) < 4:
+        return
+    # Absolute budget, not an incremental reduction on every pass.
+    limit = 9 * 397 - 500
+    excess = sum(int(val(h)) for h in leading) - limit
+    if not 0 < excess <= 500:
+        return
+    step, rest = divmod(excess, len(leading))
+    if min(int(val(h)) for h in leading) <= step + 200:
+        return
+
+    def reserve():
+        for i, h in enumerate(leading):
+            h.set(w("val"), str(int(val(h)) - step - int(i < rest)))
+
+    check.issue("Резерв обложки", "Перед длинным названием объекта", "Возможен перенос города и года",
+                "Освободить место за счёт пустых строк, не изменяя текст", reserve)
+
+
 def run_checks(parts, ref, table_style, repair, stage, describe=True):
     check = Check(repair)
     exact = catalog(check, parts, ref, table_style)
@@ -2769,6 +2879,7 @@ def run_checks(parts, ref, table_style, repair, stage, describe=True):
     restore_cover_reserve(check, parts[MAIN], ref[MAIN], stage)
     cover_expertise(check, parts[MAIN], ref[MAIN], stage)
     canonical_hidden_reserve(check, parts[MAIN], ref[MAIN])
+    cover_title_space(check, parts[MAIN])
     data_table_format(check, parts, ref)
     compact_table_introductions(check, parts[MAIN], styles(parts[STYLES]))
     bibliography(check, parts[MAIN], parts, ref)
